@@ -124,7 +124,9 @@ describe("BulkUpsertBuilder", () => {
     const root = { transactionTypeUrn: "tt" };
     b.lifecycle.add({
       steps: [{ ...root, items: [{ transactionUrn: "tx1", name: "s", labels: { a: "1" } }] }],
-      stepStarts: [{ ...root, items: [{ stepUrn: "tx1:s", info: { n: 1 } }] }],
+      stepOutcomes: [
+        { ...root, items: [{ stepUrn: "tx1:s", status: "completed", info: { n: 1 } }] },
+      ],
     });
     b.lifecycle.add({
       steps: [
@@ -142,7 +144,7 @@ describe("BulkUpsertBuilder", () => {
       DuplicateStrategy.SKIP,
     );
     b.lifecycle.add(
-      { stepStarts: [{ ...root, items: [{ stepUrn: "tx1:s" }] }] },
+      { stepOutcomes: [{ ...root, items: [{ stepUrn: "tx1:s", status: "failed" }] }] },
       DuplicateStrategy.REPLACE,
     );
 
@@ -151,7 +153,9 @@ describe("BulkUpsertBuilder", () => {
       { transactionUrn: "tx1", name: "s", labels: { a: "1", b: "2" } },
       { transactionUrn: "tx2", name: "s" },
     ]);
-    expect(body.lifecycle?.stepStarts?.[0].items).toEqual([{ stepUrn: "tx1:s" }]);
+    expect(body.lifecycle?.stepOutcomes?.[0].items).toEqual([
+      { stepUrn: "tx1:s", status: "failed" },
+    ]);
     expect(b.getCount()).toBe(3);
   });
 
