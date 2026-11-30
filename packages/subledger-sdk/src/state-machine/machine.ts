@@ -20,6 +20,7 @@ import type {
   BulkUpsertInput,
   Condition,
   Event,
+  Signal,
   StepOutcomeInput,
   Transaction,
   TransactionOutcomeInput,
@@ -265,6 +266,8 @@ export interface TransitionInput {
   state: string;
   /** The event being evaluated. */
   event: LifecycleEvent;
+  /** For a `condition-signaled` event, the signal that met the condition. */
+  signal?: Signal;
   /** The transaction as this evaluation has updated it so far. */
   updatedTransaction: TransactionView;
 }
@@ -667,6 +670,7 @@ export class StateMachine<Config = unknown> {
     ctx: EvaluationContext<Config>,
     transaction: Transaction,
     event: LifecycleEvent,
+    signal?: Signal,
   ): Promise<EvaluationResult | undefined> {
     const recorded = transaction.labels?.[STATE_LABEL];
     if (recorded === undefined) {
@@ -674,7 +678,7 @@ export class StateMachine<Config = unknown> {
         ? this.start(ctx, transaction, event)
         : undefined;
     }
-    const input: Moment = { transaction, state: recorded, event };
+    const input: Moment = { transaction, state: recorded, event, signal };
     if (this.finalStatus.has(input.state)) {
       return undefined; // no transition from final states
     }
@@ -801,7 +805,7 @@ export class StateMachine<Config = unknown> {
     input: Moment,
     first: Go & { from?: string },
   ): Promise<string> {
-    const { transaction, event } = input;
+    const { transaction, event, signal } = input;
     let previousStates = listOf(transaction.labels?.[PREVIOUS_STATES_LABEL]);
     let move = first;
     for (let passed = 0; ; passed++) {
@@ -831,7 +835,7 @@ export class StateMachine<Config = unknown> {
             step.when({ transaction, updatedTransaction, from, previousStates }),
         )
         .map(stepNameOf);
-      const here: Moment = { transaction, state, event };
+      const here: Moment = { transaction, state, event, signal };
       if (planned.length > 0 || stateDef.then === undefined) {
         this.label(builder, transaction, state, previousStates, planned);
         if (planned.length > 0) {
@@ -1037,11 +1041,12 @@ export async function handleEvents<Config>(
     if (!machines.some((m) => m.handles(event))) {
       continue;
     }
-    const transaction = await readTransaction(ctx.subledger, event);
-    if (!transaction) {
+    const read = await readTransaction(ctx.subledger, event);
+    if (!read) {
       log.warn(`${event.transactionUrn} not found; skipping ${event.name}`);
       continue;
     }
+    const { transaction, signal } = read;
     const machine = machines.find(
       (m) => m.def.transactionFilter === undefined || m.def.transactionFilter(transaction),
     );
@@ -1049,7 +1054,7 @@ export async function handleEvents<Config>(
       log.warn(`No state machine drives ${transaction.urn}; skipping ${event.name}`);
       continue;
     }
-    const result = await machine.evaluate(ctx, transaction, event);
+    const result = await machine.evaluate(ctx, transaction, event, signal);
     if (result) {
       log.info(`${transaction.name} ${event.name}: ${result.from ?? "(new)"} -> ${result.to}`);
       await ctx.subledger.bulkUpsert(result.body);
@@ -1057,11 +1062,16 @@ export async function handleEvents<Config>(
   }
 }
 
-/** Read an event's transaction, with its children. */
+/**
+ * Read an event's transaction with its children and, for a
+ * `condition-signaled` event, the signal it reports, in one query.
+ */
 export async function readTransaction(
   client: SubledgerReader,
   event: LifecycleEvent,
-): Promise<Transaction | undefined> {
+): Promise<{ transaction: Transaction; signal?: Signal } | undefined> {
+  const signalKey = (event.detail as { signalIdempotencyKey?: string } | undefined)
+    ?.signalIdempotencyKey;
   const out = await client.bulkQuery({
     lifecycle: {
       transactions: [
@@ -1071,10 +1081,14 @@ export async function readTransaction(
           limit: 1,
         },
       ],
+      ...(event.eventType === "condition-signaled" && signalKey
+        ? { signals: { equal: [{ field: "idempotencyKey", value: signalKey }], limit: 1 } }
+        : {}),
     },
     options: { includeChildren: true },
   });
-  return out.lifecycle?.transactions?.[0]?.items?.[0];
+  const transaction = out.lifecycle?.transactions?.[0]?.items?.[0];
+  return transaction && { transaction, signal: out.lifecycle?.signals?.items?.[0] };
 }
 
 // ---------------------------------------------------------------------------
