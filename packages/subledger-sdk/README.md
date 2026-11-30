@@ -285,6 +285,14 @@ A transition decides from its transaction, as read before the event, and from ev
 - A transition on a `condition-signaled` event acts on the fact its condition names. Evidence of later facts may already be visible; the signals for those facts act on them.
 - Data that changes, such as a position or its holds, can change between a transition's read and the landing of its rows. A condition the transition checked, such as funds being available, holds only where the write itself enforces it.
 
+Reading a row by URN gives the same answer when the event is replayed. A search by filter can also find rows that other writers added since, including rows of another transaction. A transaction's rows can be named by URN from:
+
+- the event's signal, whose `info` names the rows written with it;
+- a step's outcome, whose `info` can name the rows the step's evidence identified, such as the lock a lock step created;
+- the transaction itself: its labels that point at other rows, and the names of rows it owns, which are fixed when they are written.
+
+A search fits two cases: reference data the transaction does not name, such as accounts and assets, read when the transaction is planned; and rows the transaction owns whose current state is the question, such as its active holds, filtered by the transaction as their cause. A transition on a step's outcome, which carries no signal, can decide from the transaction itself: its state, its steps and the outcome.
+
 Rows added earlier in the same evaluation are held in the builder until the evaluation's body is written. `updatedTransaction` includes the labels and legs among them; a transition reads any other row it depends on from the builder.
 
 ### Usage
