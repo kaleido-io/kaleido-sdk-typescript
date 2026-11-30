@@ -1069,7 +1069,44 @@ describe("handleEvents", () => {
 
   it("reads one event's transaction with readTransaction", async () => {
     const c = client(read(record()));
-    expect(await readTransaction(c, event("transaction-accepted"))).toMatchObject({ urn: TX });
+    expect(await readTransaction(c, event("transaction-accepted"))).toMatchObject({
+      transaction: { urn: TX },
+    });
     expect(c.bulkQuery.mock.calls[0][0].lifecycle?.signals).toBeUndefined();
+  });
+
+  it("gives a condition-signaled transition the signal, read with its transaction", async () => {
+    const signal = {
+      id: 7,
+      created: T0,
+      idempotencyKey: "k7",
+      source: "indexer",
+      waitKey: "w1",
+      info: { urns: ["urn:a"] },
+    };
+    const seen: unknown[] = [];
+    const signaled = stateMachine({
+      initial: go("start"),
+      states: {
+        start: {
+          on: {
+            "condition-signaled.c.*": { run: (_ctx, input) => (seen.push(input.signal), stay()) },
+          },
+        },
+      },
+    });
+    const c = client({
+      lifecycle: { transactions: [{ items: [inState("start")] }], signals: { items: [signal] } },
+    });
+    const signaledEvent = {
+      ...event("condition-signaled.c.7"),
+      detail: { signalId: 7, signalIdempotencyKey: "k7" },
+    };
+    await handleEvents({ config: {}, subledger: c }, [signaled], [signaledEvent]);
+    expect(c.bulkQuery.mock.calls[0][0].lifecycle?.signals).toEqual({
+      equal: [{ field: "idempotencyKey", value: "k7" }],
+      limit: 1,
+    });
+    expect(seen).toEqual([signal]);
   });
 });

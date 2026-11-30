@@ -281,6 +281,7 @@ A transition decides from its transaction, as read before the event, and from ev
 
 - Evidence is written once and then fixed: a label written `create_or_ignore`, a data item, an indexed chain row. A later read finds at least what an earlier read found.
 - A source writes its evidence and the signal for it in one bulk upsert. A transition on the signal therefore finds the evidence.
+- A signal's `info` names the evidence it reports, by URN, and holds nothing else. A transition on a `condition-signaled` event receives the signal as `input.signal` and reads the rows it names, without a search.
 - A transition on a `condition-signaled` event acts on the fact its condition names. Evidence of later facts may already be visible; the signals for those facts act on them.
 - Data that changes, such as a position or its holds, can change between a transition's read and the landing of its rows. A condition the transition checked, such as funds being available, holds only where the write itself enforces it.
 
