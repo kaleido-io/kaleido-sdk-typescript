@@ -349,6 +349,32 @@ describe("declared targets", () => {
       "    settling: settle",
     ]);
   });
+
+  it("draw a state whose name is not a mermaid ID under an alias, labelled with its name", () => {
+    const hyphenated = stateMachine({
+      initial: "received",
+      final: ["fully-done"],
+      states: {
+        received: {
+          on: { "transaction-accepted": { to: ["in-transit"], run: () => go("in-transit") } },
+        },
+        "in-transit": {
+          steps: ["mint-tokens"],
+          on: { "step-outcome.mint-tokens": { to: ["fully-done"], run: () => go("fully-done") } },
+        },
+      },
+    });
+    expect(hyphenated.mermaid().split("\n")).toEqual([
+      "stateDiagram-v2",
+      '    state "in-transit" as in_transit',
+      '    state "fully-done" as fully_done',
+      "    [*] --> received",
+      "    received --> in_transit: transaction-accepted",
+      "    in_transit --> fully_done: step-outcome.mint-tokens",
+      "    fully_done --> [*]",
+      "    in_transit: mint-tokens",
+    ]);
+  });
 });
 
 describe("steps", () => {
