@@ -545,22 +545,30 @@ export class StateMachine<Config = unknown> {
   /**
    * A mermaid `stateDiagram-v2` of the machine: one arrow per source and
    * target, labeled with the event keys that take it, and under each state
-   * its steps. The machine's own transitions leave one "any state" node.
+   * its steps. The machine's own transitions leave one "any state" node. A
+   * state whose name is not a mermaid ID is drawn under an alias and labelled
+   * with its name.
    */
   mermaid(): string {
+    const aliases = mermaidAliases([
+      this.def.initial,
+      ...Object.keys(this.def.states),
+      ...this.def.final,
+    ]);
+    const id = (state: string) => aliases.get(state) ?? state;
     const eventKeysByArrow = new Map<string, string[]>();
     const reached = new Set<string>();
     const draw = (from: string, transitions: Transition<Config>[]) => {
       for (const { eventKey, to } of transitions) {
         for (const target of to) {
-          const arrow = `${from} --> ${target}`;
+          const arrow = `${from} --> ${id(target)}`;
           eventKeysByArrow.set(arrow, [...(eventKeysByArrow.get(arrow) ?? []), eventKey]);
-          reached.add(target);
+          reached.add(id(target));
         }
       }
     };
     for (const [state, transitions] of this.byState) {
-      draw(state, transitions);
+      draw(id(state), transitions);
     }
     draw("anyState", this.anyState);
 
@@ -568,22 +576,50 @@ export class StateMachine<Config = unknown> {
     if (this.def.on) {
       lines.push('    state "any state" as anyState');
     }
-    lines.push(`    [*] --> ${this.def.initial}`);
+    for (const [state, alias] of aliases) {
+      lines.push(`    state "${state}" as ${alias}`);
+    }
+    lines.push(`    [*] --> ${id(this.def.initial)}`);
     for (const [arrow, eventKeys] of eventKeysByArrow) {
       lines.push(`    ${arrow}: ${eventKeys.join("<br/>")}`);
     }
+    const finalIds = new Set(this.def.final.map(id));
     for (const state of reached) {
-      if (this.def.final.includes(state)) {
+      if (finalIds.has(state)) {
         lines.push(`    ${state} --> [*]`);
       }
     }
     for (const [state, { steps = [] }] of Object.entries(this.def.states)) {
       if (steps.length > 0) {
-        lines.push(`    ${state}: ${steps.join("<br/>")}`);
+        lines.push(`    ${id(state)}: ${steps.join("<br/>")}`);
       }
     }
     return lines.join("\n");
   }
+}
+
+/** A mermaid state ID: letters, digits and underscores */
+const MERMAID_ID = /^\w+$/;
+
+/**
+ * The alias each state needs in a mermaid diagram, by state name: its name
+ * with every other character as `_`, numbered when that alias is taken. States
+ * whose names are mermaid IDs keep them and are left out.
+ */
+function mermaidAliases(states: string[]): Map<string, string> {
+  const names = [...new Set(states)];
+  const taken = new Set(["anyState", ...names.filter((s) => MERMAID_ID.test(s))]);
+  const aliases = new Map<string, string>();
+  for (const state of names.filter((s) => !MERMAID_ID.test(s))) {
+    const base = state.replace(/\W/g, "_");
+    let alias = base;
+    for (let n = 2; taken.has(alias); n++) {
+      alias = `${base}_${n}`;
+    }
+    taken.add(alias);
+    aliases.set(state, alias);
+  }
+  return aliases;
 }
 
 // ---------------------------------------------------------------------------
