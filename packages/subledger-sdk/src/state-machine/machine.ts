@@ -59,6 +59,12 @@ export const PLANNED_STEPS_LABEL = "plannedSteps";
 // ---------------------------------------------------------------------------
 // Definitions
 
+/** The key that names a state's `then` transition. */
+const THEN = "then";
+
+/** The key that names the machine's `onStepFailed` transition. */
+const ON_STEP_FAILED = "onStepFailed";
+
 /** The state machine definition. */
 export interface StateMachineDef<Config = unknown> {
   /** The transition a transaction takes on its first evaluation. */
@@ -67,6 +73,11 @@ export interface StateMachineDef<Config = unknown> {
   states: Record<string, StateDef<Config>>;
   /** Transitions that apply in every non-final state, after the state's own. */
   on?: StateTransitions<Config>;
+  /**
+   * The transition taken when a step of the current state fails and no
+   * transition in `on` handles its outcome.
+   */
+  onStepFailed?: TransitionEntry<Config> | Next;
   /** Whether the machine drives a transaction, for hosts that run several machines. Defaults to every transaction. */
   transactionFilter?: (transaction: Transaction) => boolean;
   /** Options for how the machine runs. */
@@ -210,8 +221,7 @@ export type EventKey =
 
 /** A transition on an event: one that may move the transaction, or one that only stays or passes. */
 export type TransitionEntry<Config = unknown> =
-  | MovingTransition<Config>
-  | StayingTransition<Config>;
+  MovingTransition<Config> | StayingTransition<Config>;
 
 /** A transition that may move the transaction. */
 export interface MovingTransition<Config = unknown> {
@@ -501,15 +511,18 @@ function completableStates<Config>(def: StateMachineDef<Config>, ignore: string[
   return completable;
 }
 
-/** The targets of a state's `then`, its transitions and the machine's own; none for a final state. */
+/** The possible targets of a state's transitions, including `then` and `onStepFailed`. */
 function successorsOf<Config>(def: StateMachineDef<Config>, state: string): string[] {
   const stateDef = simpleStateOf(def, state);
   if (!stateDef) {
     return [];
   }
-  return [...thenOf(stateDef), ...transitionsOf(stateDef.on), ...transitionsOf(def.on)].flatMap(
-    ({ to }) => to,
-  );
+  return [
+    ...thenOf(stateDef),
+    ...transitionsOf(stateDef.on),
+    ...transitionsOf(def.on),
+    ...onStepFailedOf(def, state),
+  ].flatMap(({ to }) => to);
 }
 
 /** Every state in declared order. */
@@ -531,9 +544,16 @@ function stepsOf<Config>(def: StateMachineDef<Config>, state: string): string[] 
   return (simpleStateOf(def, state)?.steps ?? []).map(stepNameOf);
 }
 
+/** The machine's `onStepFailed`, only for a state with steps. */
+function onStepFailedOf<Config>(def: StateMachineDef<Config>, state: string): Transition<Config>[] {
+  return def.onStepFailed === undefined || stepsOf(def, state).length === 0
+    ? []
+    : [transitionOf(ON_STEP_FAILED, def.onStepFailed)];
+}
+
 /** A state's `then` as a transition keyed "then", or none. */
 function thenOf<Config>(stateDef: SimpleStateDef<Config>): Transition<Config>[] {
-  return stateDef.then === undefined ? [] : [transitionOf("then", stateDef.then)];
+  return stateDef.then === undefined ? [] : [transitionOf(THEN, stateDef.then)];
 }
 
 // ---------------------------------------------------------------------------
@@ -578,6 +598,8 @@ export class StateMachine<Config = unknown> {
   private readonly byState: Map<string, Transition<Config>[]>;
   /** The machine's own transitions, which apply in every non-final state. */
   private readonly anyState: Transition<Config>[];
+  /** The machine's `onStepFailed` transition, if it has one. */
+  private readonly stepFailed: Transition<Config>[];
   /** The transaction status each final state concludes with. */
   private readonly finalStatus: Map<string, TransactionOutcomeInput["status"]>;
 
@@ -594,6 +616,8 @@ export class StateMachine<Config = unknown> {
       }),
     );
     this.anyState = transitionsOf(def.on);
+    this.stepFailed =
+      def.onStepFailed === undefined ? [] : [transitionOf(ON_STEP_FAILED, def.onStepFailed)];
     this.finalStatus = new Map(
       Object.entries(def.states).flatMap(([state, s]) =>
         s.type === "final" ? [[state, s.outcome] as const] : [],
@@ -639,7 +663,7 @@ export class StateMachine<Config = unknown> {
       }
       checkTransitions(state, [...thenOf(stateDef), ...transitions], known);
     }
-    checkTransitions("any state", this.anyState, known);
+    checkTransitions("any state", [...this.anyState, ...this.stepFailed], known);
   }
 
   /**
@@ -717,18 +741,23 @@ export class StateMachine<Config = unknown> {
 
   /**
    * Run the transitions that match the event, each with a fresh builder,
-   * until one handles it (does not pass). Returns that transition's builder
-   * and result, or an empty builder and a stay when none handles it.
+   * until one handles it (does not pass): the state's own, the machine's own,
+   * then `onStepFailed` for the failed outcome of a step of the state.
+   * Returns that transition's builder and result, or an empty builder and a
+   * stay when none handles it.
    */
   private async transition(
     ctx: EvaluationContext<Config>,
     input: Moment,
   ): Promise<{ builder: BulkUpsertBuilder; next: Go | Stay }> {
     const thisState = this.byState.get(input.state) ?? [];
-    const matches = [...thisState, ...this.anyState].filter(({ eventKey }) =>
-      matchesKey(eventKey, input.event.name),
-    );
-    for (const transition of matches) {
+    const candidates = [
+      ...[...thisState, ...this.anyState].filter(({ eventKey }) =>
+        matchesKey(eventKey, input.event.name),
+      ),
+      ...this.stepFailedFor(input),
+    ];
+    for (const transition of candidates) {
       const builder = transitionBuilder();
       const next = await this.run(ctx, builder, input, transition);
       if (next.action !== "pass") {
@@ -736,6 +765,15 @@ export class StateMachine<Config = unknown> {
       }
     }
     return { builder: transitionBuilder(), next: stay() };
+  }
+
+  /** The machine's `onStepFailed`, when the event is the failed outcome of a step of the current state. */
+  private stepFailedFor({ transaction, state, event }: Moment): Transition<Config>[] {
+    if (event.eventType !== "step-outcome") {
+      return [];
+    }
+    const step = transaction.steps?.find((s) => s.urn === event.subjectUrn);
+    return step?.status === "failed" && step.labels?.[STATE_LABEL] === state ? this.stepFailed : [];
   }
 
   /** Run one transition, with the transaction as the builder has updated it. A `go` to a state outside its `to` list is an error. */
@@ -978,8 +1016,8 @@ export class StateMachine<Config = unknown> {
   /**
    * A mermaid `stateDiagram-v2` of the machine: one arrow per source and
    * target, labeled with the event keys that take it or "then", and under
-   * each state its steps. The machine's own transitions leave one "any
-   * state" node.
+   * each state its steps. The machine's global transitions all leave one
+   * "any state" node, and `onStepFailed` renders one "step failed" node.
    */
   mermaid(): string {
     const eventKeysByArrow = new Map<string, string[]>();
@@ -997,10 +1035,14 @@ export class StateMachine<Config = unknown> {
       draw(state, [...thenOf(simpleStateOf(this.def, state)!), ...transitions]);
     }
     draw("anyState", this.anyState);
+    draw("stepFailed", this.stepFailed);
 
     const lines = ["stateDiagram-v2"];
     if (this.def.on) {
       lines.push('    state "any state" as anyState');
+    }
+    if (this.def.onStepFailed) {
+      lines.push('    state "step failed" as stepFailed');
     }
     for (const target of this.initial.to) {
       lines.push(`    [*] --> ${target}`);
@@ -1177,7 +1219,8 @@ function checkTransitions<Config>(
   for (const { eventKey, to } of transitions) {
     const split = splitName(eventKey);
     const validKey =
-      eventKey === "then" ||
+      eventKey === THEN ||
+      eventKey === ON_STEP_FAILED ||
       (split?.type !== "transaction-accepted" &&
         split?.parts.every((part) => part === "*" || (part && !part.includes("*"))));
     if (!validKey) {

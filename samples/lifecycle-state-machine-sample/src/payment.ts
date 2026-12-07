@@ -14,11 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import {
-  go,
-  ifFailed,
-  stateMachine,
-} from "@kaleido-io/subledger-sdk/state-machine";
+import { go, stateMachine } from "@kaleido-io/subledger-sdk/state-machine";
 
 /**
  * A simple payment lifecycle. Each state is a fact about the payment. In
@@ -36,13 +32,11 @@ export const payment = stateMachine({
     settled: { type: "final", outcome: "completed" },
     failed: { type: "final", outcome: "failed" },
   },
-  on: {
-    "step-outcome.*": ifFailed({
-      run: (_ctx, { transaction, event }) => {
-        const step = transaction.steps?.find((s) => s.urn === event.subjectUrn);
-        return go("failed", { error: `${step?.name} failed` });
-      },
-      to: ["failed"],
-    }),
+  onStepFailed: {
+    run: (_ctx, { transaction, event }) => {
+      const step = transaction.steps?.find((s) => s.urn === event.subjectUrn);
+      return go("failed", { error: `${step?.name} failed` });
+    },
+    to: ["failed"],
   },
 });

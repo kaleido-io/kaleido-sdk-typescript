@@ -219,6 +219,99 @@ describe("ifCompleted and ifFailed", () => {
   });
 });
 
+describe("onStepFailed", () => {
+  const machine = stateMachine({
+    initial: go("a"),
+    states: {
+      a: {
+        steps: ["x", "y"],
+        then: go("b"),
+        on: { "step-outcome.y": ifFailed(go("retrying")) },
+      },
+      b: { steps: ["z"], then: go("done") },
+      waiting: { on: { "transaction-outcome": go("done") } },
+      done: { type: "final", outcome: "completed" },
+      retrying: { type: "final", outcome: "failed" },
+      failed: { type: "final", outcome: "failed" },
+    },
+    onStepFailed: {
+      run: (_ctx, { event }) => go("failed", { error: `${event.name} failed` }),
+      to: ["failed"],
+    },
+  });
+  const failed = (name: string, addedIn: string, state: string) =>
+    machine.evaluate(
+      ctx,
+      inState(state, { steps: [step(name, addedIn, "failed")] }),
+      outcome(name),
+    );
+
+  it("runs when a step of the current state fails", async () => {
+    const result = await failed("x", "a", "a");
+    expect(result).toMatchObject({ to: "failed" });
+    expect(outcomesOf(result)).toMatchObject([
+      { status: "failed", error: "step-outcome.x failed" },
+    ]);
+  });
+
+  it("runs after the transitions in on that match the outcome, if none handles it", async () => {
+    expect(await failed("y", "a", "a")).toMatchObject({ to: "retrying" });
+  });
+
+  it("does not run for a step of a state the transaction has left", async () => {
+    expect(await failed("x", "a", "b")).toBeUndefined();
+  });
+
+  it("does not run for a completed step", async () => {
+    const result = await machine.evaluate(
+      ctx,
+      inState("a", {
+        labels: { state: "a", plannedSteps: "x,y" },
+        steps: [step("x", "a", "completed")],
+      }),
+      outcome("x"),
+    );
+    expect(stepsOf(result)).toEqual(["y"]);
+  });
+
+  it("stays when it passes", async () => {
+    const passing = stateMachine({
+      initial: go("a"),
+      states: {
+        a: { steps: ["x"], then: go("done") },
+        done: { type: "final", outcome: "completed" },
+      },
+      onStepFailed: { run: () => pass() },
+    });
+    const result = await passing.evaluate(
+      ctx,
+      inState("a", { steps: [step("x", "a", "failed")] }),
+      outcome("x"),
+    );
+    expect(result).toBeUndefined();
+  });
+
+  it("leads out of each state with steps only", () => {
+    expect(reachableStates(machine.def, "b").has("failed")).toBe(true);
+    expect(reachableStates(machine.def, "waiting").has("failed")).toBe(false);
+  });
+
+  it("draws one step failed node", () => {
+    expect(machine.mermaid().split("\n")).toEqual(
+      expect.arrayContaining([
+        '    state "step failed" as stepFailed',
+        "    stepFailed --> failed: onStepFailed",
+      ]),
+    );
+  });
+
+  it("refuses an onStepFailed to a state the machine does not define", () => {
+    expect(() =>
+      stateMachine({ initial: go("a"), states: { a: {} }, onStepFailed: go("nowhere") }),
+    ).toThrow("Transition any state on onStepFailed: goes to unknown state nowhere");
+  });
+});
+
 describe("evaluate", () => {
   const machine = stateMachine({
     initial: go("received"),
@@ -560,9 +653,9 @@ describe("evaluate", () => {
   });
 
   it("prepares a step when it is added, from earlier steps and reads, then applies prepareStep", async () => {
-    const bulkQuery = jest.fn(
-      async (): Promise<BulkQueryOutput> => ({ registry: { assets: { count: 3 } } }),
-    );
+    const bulkQuery = jest.fn(async (): Promise<BulkQueryOutput> => ({
+      registry: { assets: { count: 3 } },
+    }));
     const prepared = stateMachine({
       initial: go("accepted"),
       states: {

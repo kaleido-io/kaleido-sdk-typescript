@@ -190,7 +190,7 @@ const transfer = stateMachine({
     completed: { type: "final", outcome: "completed" },
     failed: { type: "final", outcome: "failed" },
   },
-  on: { "step-outcome.*": ifFailed({ run: () => go("failed"), to: ["failed"] }) },
+  onStepFailed: go("failed"),
 });
 ```
 
@@ -221,6 +221,7 @@ A definition is comprised of:
 | `initial`           | The initial transition a transaction takes on its first evaluation, or the move it makes        |
 | `states`            | Every state, simple and final, in display order                                                 |
 | `on`                | Global transitions that apply in every non-final state, evaluated after the state's own         |
+| `onStepFailed`      | The transition taken when a step of the current state fails, when not handled by `on`           |
 | `transactionFilter` | Optional filter to determine whether the machine drives a particular transaction                |
 | `options`           | Optional `expectedStates`, which lists the states expected to follow a state, and `prepareStep` |
 
@@ -253,7 +254,9 @@ A transition receives a context and an input. The context is the environment: th
 
 A state's `steps` lists the steps it may run, in order. A step is a name, or `{ name, when?, prepare? }`, where the optional `when` decides whether the transaction runs it. Each `when` is asked once, on entering the state, with the transaction, the updated transaction, the state it came from and the states it has left. The chosen steps are recorded in the `plannedSteps` label.
 
-The chosen steps run one at a time. Entering the state adds the first. When one completes, the next is added; after the last, the state's `then` runs. With no step chosen, `then` runs on entry, so a transaction can pass through several states in one evaluation. A failed step does not complete, so nothing follows it: a transition on its outcome decides. The outcome of a step of a state the transaction has left does not advance anything.
+The chosen steps run one at a time. Entering the state adds the first, each completion adds the next, and the state's `then` runs after the last. With no step chosen, `then` runs on entry, so a transaction can pass through several states in one evaluation.
+
+When a step fails, the state's later steps are not added. A transition in `on` for that step's outcome can handle the failure; otherwise `onStepFailed` does. The outcome of a step from a state the transaction has already left neither adds a step nor reaches `onStepFailed`.
 
 A step completes when its outcome is written. A step workflow writes it when the work is finished. Where the work has an effect that lands later, a transition on the evidence writes it with `concludeStep`, completed or failed.
 
