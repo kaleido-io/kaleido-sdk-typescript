@@ -204,7 +204,7 @@ The machine also records what a user sees of the plan: the `state`, `plannedStep
 - a deadline applies: the lifecycle has no timers, so a scheduler signals it as one more source;
 - several facts are waited on in no fixed order.
 
-A source, such as an indexer, writes its evidence and signals a condition's `waitKey`. A transition reads the evidence and decides. A step whose effect another source records, such as a chain transaction an indexer records, stays open until a transition on that evidence concludes it with `concludeStep`. Its runner opens a condition named for the fact it waits on, such as `mint-indexed`, and labelled with the step. In the Dispatch shape, a runner may instead hold the step open until its own effect lands.
+A condition is a request to receive the signals on its `waitKey`, nothing more: it has no status and never closes, fails or completes. A source, such as an indexer, writes its evidence and signals a condition's `waitKey`. A transition reads the evidence and decides. A step whose effect another source records, such as a chain transaction an indexer records, stays open until a transition on that evidence concludes it with `concludeStep`. Its runner opens a condition named for the fact it waits on, such as `mint-indexed`, and labelled with the step. In the Dispatch shape, a runner may instead hold the step open until its own effect lands.
 
 ### Definition
 
@@ -264,6 +264,19 @@ A step is named by its transaction and its name, and every row is written `creat
 A step's `prepare(ctx, { transaction, state, event, updatedTransaction })` returns its labels and info, and runs each time the machine adds the step. The step is added on entering its state, or on the completion of the state's previous step, so `prepare` reads what earlier steps recorded. It may read evidence through `ctx.subledger`, under the rules in [Reading evidence](#reading-evidence). A runner can take its input from the labels and info `prepare` gives the step.
 
 `options.prepareStep(step, { transaction, state, updatedTransaction })` then adds labels or info to every step before the machine writes it. It cannot rename the step. `stepNameOf` gives the name of a step a state declares.
+
+### Choosing steps and states
+
+A step is one piece of the transaction's own work. Within a state, good places to split the work into steps are where control of value changes, where a failure needs different handling, where part of the work is optional (a `when` chooses whole steps), and where a different runner does it. Preparatory work, such as reading data or building a message, is usually part of the step that needs it, not a step of its own. The machine is the place to decide which steps run (`when`) and what each step receives (`prepare`); each step then does its one piece of work without choosing what to do from the transaction.
+
+A state should generally be a fact that has become true of the transaction, such as `accepted` or `settled`, rather than an activity such as `settling`. A new state is usually worth adding where:
+
+- a record shared with another party, such as a smart contract, changes status;
+- the transaction starts waiting on another party or source;
+- the transaction reacts differently to another source's events, such as honouring or refusing a cancel;
+- the transaction passes its point of no return.
+
+Between those points, consecutive steps can share one working state.
 
 ### Entering a state
 
