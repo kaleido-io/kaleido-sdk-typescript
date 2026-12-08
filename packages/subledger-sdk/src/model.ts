@@ -76,6 +76,7 @@ export const IDENTITY: {
     legs: ["transactionUrn", "name"],
     signals: ["idempotencyKey"],
     steps: ["transactionUrn", "name"],
+    stateTransitions: ["transactionUrn", "name"],
     stepStarts: ["stepUrn"],
     stepOutcomes: ["stepUrn"],
     transactions: ["name"],

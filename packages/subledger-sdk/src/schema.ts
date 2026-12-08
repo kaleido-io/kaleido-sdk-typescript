@@ -1828,6 +1828,77 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/lifecycle/transaction-types/{transactionTypeRef}/state-transitions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** @description List state transitions */
+        get: operations["listStateTransition"];
+        put?: never;
+        /** @description Move a transaction's state */
+        post: operations["createStateTransition"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/lifecycle/transaction-types/{transactionTypeRef}/state-transitions/{stateTransitionRef}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** @description Get a state transition */
+        get: operations["getStateTransition"];
+        /** @description Move a transaction's state, or restate a state transition's info */
+        put: operations["replaceStateTransition"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** @description Update a state transition's info or labels */
+        patch: operations["patchStateTransition"];
+        trace?: never;
+    };
+    "/lifecycle/transaction-types/{transactionTypeRef}/state-transitions/aggregate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** @description Aggregate state transitions */
+        post: operations["aggregateStateTransition"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/lifecycle/transaction-types/{transactionTypeRef}/state-transitions/query": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** @description Query state transitions */
+        post: operations["queryStateTransition"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/lifecycle/transaction-types/{transactionTypeRef}/step-outcomes": {
         parameters: {
             query?: never;
@@ -5678,18 +5749,18 @@ export interface components {
             /** @description References and statuses the event carries, never payloads */
             detail?: any;
             /**
-             * @description The write that produced the event: transaction-accepted, transaction-outcome, step-added, step-started, step-outcome, leg-added, condition-added or condition-signaled
+             * @description The write that produced the event: transaction-created, transaction-accepted (deprecated), transaction-outcome, step-added, step-started, step-outcome, leg-added, condition-added, condition-signaled or state-transitioned
              * @enum {string}
              */
-            eventType: "transaction-accepted" | "transaction-outcome" | "step-added" | "step-started" | "step-outcome" | "leg-added" | "condition-added" | "condition-signaled";
+            eventType: "transaction-created" | "transaction-accepted" | "transaction-outcome" | "step-added" | "step-started" | "step-outcome" | "leg-added" | "condition-added" | "condition-signaled" | "state-transitioned";
             /**
              * Format: int64
              * @description Immutable integer primary key assigned by the database, providing stable ordering and paging cursors
              */
             id: number;
-            /** @description Event name: the event type, then the member names it concerns */
+            /** @description Event name: the event type, then the names or ids of the members it concerns */
             name: string;
-            /** @description The subject the event is about: the transaction for a transaction event, or the step, leg or condition it names */
+            /** @description The subject the event is about: the transaction for a transaction or state transition event, or the step, leg or condition it names */
             subjectUrn: string;
             /** @description The transaction type the event is in, read-only and denormalized from its transaction */
             transactionTypeUrn: string;
@@ -6213,6 +6284,8 @@ export interface components {
             /** @description Queries for legs, per type */
             legs?: components["schemas"]["TransactionTypeQuery"][];
             signals?: components["schemas"]["QueryJSON"];
+            /** @description Queries for state transitions, per type */
+            stateTransitions?: components["schemas"]["TransactionTypeQuery"][];
             /** @description Queries for step outcomes, per type */
             stepOutcomes?: components["schemas"]["TransactionTypeQuery"][];
             /** @description Queries for step starts, per type */
@@ -6269,6 +6342,17 @@ export interface components {
                 /** @description Items returned by the query */
                 items?: components["schemas"]["Signal"][];
             } | null;
+            /** @description State transitions matching each query */
+            stateTransitions?: {
+                /** @description True if all matching items are included in the results */
+                allItems?: boolean;
+                /** @description Number of results returned */
+                count?: number;
+                /** @description Items returned by the query */
+                items?: components["schemas"]["StateTransition"][];
+                /** @description The full URN of the transaction type the query read */
+                transactionTypeUrn?: string;
+            }[];
             /** @description Step outcomes matching each query */
             stepOutcomes?: {
                 /** @description True if all matching items are included in the results */
@@ -6388,6 +6472,24 @@ export interface components {
                  */
                 updateStrategy: "create_only" | "create_or_ignore" | "create_or_replace";
             } | null;
+            /** @description State transitions to record, per type, applied in the order given */
+            stateTransitions?: {
+                /** @description The items of this entity type to upsert */
+                items: components["schemas"]["StateTransitionInput"][];
+                /**
+                 * @description Label write strategy for this entity type: create_or_update or create_or_ignore. Required when any item in the section carries labels
+                 * @enum {string}
+                 */
+                labelStrategy?: "create_or_update" | "create_or_ignore";
+                options?: components["schemas"]["BulkEntityOptions"];
+                /** @description The transaction type every item of this section is written under - a ref or full URN. Refs inside the items are read relative to it */
+                transactionTypeUrn: string;
+                /**
+                 * @description Row write strategy for this entity type: create_only, create_or_ignore, or create_or_replace (required)
+                 * @enum {string}
+                 */
+                updateStrategy: "create_only" | "create_or_ignore" | "create_or_replace";
+            }[];
             /** @description Step outcomes to record, per type */
             stepOutcomes?: {
                 /** @description The items of this entity type to upsert */
@@ -6524,6 +6626,19 @@ export interface components {
                 updated?: components["schemas"]["URN"][];
             }[];
             signals?: components["schemas"]["SignalsResult"];
+            /** @description Results of state transition writes */
+            stateTransitions?: {
+                /** @description URNs of rows that were created */
+                created?: components["schemas"]["URN"][];
+                /** @description URNs of rows that were ignored due to conflict */
+                ignored?: components["schemas"]["URN"][];
+                /** @description Rows written to the database */
+                rows?: components["schemas"]["StateTransition"][];
+                /** @description The full URN of the transaction type the section was written under */
+                transactionTypeUrn?: string;
+                /** @description URNs of rows that were updated */
+                updated?: components["schemas"]["URN"][];
+            }[];
             /** @description Results of step outcome writes */
             stepOutcomes?: {
                 /** @description URNs of rows that were created */
@@ -7531,6 +7646,55 @@ export interface components {
             originUrn?: string | null;
         };
         /** @description Items returned by the query */
+        StateTransition: {
+            /** @description URN of the reason for the move (immutable). Recorded, never resolved */
+            causationUrn?: string | null;
+            created: components["schemas"]["FFTime"];
+            /** @description The state the transaction moves from (immutable): its current state, or omitted for its first move. A different value is refused with a conflict */
+            from?: string | null;
+            /**
+             * Format: int64
+             * @description Immutable integer primary key assigned by the database, providing stable ordering and paging cursors
+             */
+            id: number;
+            /** @description Additional descriptive information, stored verbatim and never interpreted by the service */
+            info?: any;
+            /** @description Key-value labels attached to the resource. Indexed and filterable */
+            labels?: {
+                [key: string]: string;
+            };
+            /** @description Unique name of the state transition within its transaction (URN segment). A move named after its cause is recorded once, however often the cause is redelivered */
+            name: string;
+            /** @description The state the transaction moves to (required, immutable) */
+            to: string;
+            /** @description The transaction type the state transition is in, read-only and denormalized from its transaction */
+            transactionTypeUrn: string;
+            /** @description The transaction the state transition belongs to - a reference or full URN (immutable) */
+            transactionUrn: string;
+            updated: components["schemas"]["FFTime"];
+            /** @description Canonical URN of the resource */
+            urn: string;
+        };
+        /** @description The items of this entity type to upsert */
+        StateTransitionInput: {
+            /** @description URN of the reason for the move (immutable). Recorded, never resolved */
+            causationUrn?: string | null;
+            /** @description The state the transaction moves from (immutable): its current state, or omitted for its first move. A different value is refused with a conflict */
+            from?: string | null;
+            /** @description Additional descriptive information, stored verbatim and never interpreted by the service */
+            info?: any;
+            /** @description Key-value labels attached to the resource. Indexed and filterable */
+            labels?: {
+                [key: string]: string;
+            };
+            /** @description Unique name of the state transition within its transaction (URN segment). A move named after its cause is recorded once, however often the cause is redelivered */
+            name: string;
+            /** @description The state the transaction moves to (required, immutable) */
+            to: string;
+            /** @description The transaction the state transition belongs to - a reference or full URN (immutable) */
+            transactionUrn?: string;
+        };
+        /** @description Items returned by the query */
         Step: {
             created: components["schemas"]["FFTime"];
             /**
@@ -8206,6 +8370,10 @@ export interface components {
             /** @description Unique name of the transaction within its type (URN segment), by convention the end-to-end reference */
             name: string;
             outcome?: components["schemas"]["TransactionOutcome"];
+            /** @description Lifecycle state: set by the first state transition and moved by each later one (read-only) */
+            state?: string | null;
+            /** @description Every state transition in the order written, when the read asks for children */
+            stateTransitions?: components["schemas"]["StateTransition"][];
             /**
              * @description Lifecycle status: active until a transaction outcome is written for it, then completed or failed (read-only)
              * @enum {string}
@@ -15352,6 +15520,273 @@ export interface operations {
             };
         };
     };
+    listStateTransition: {
+        parameters: {
+            query?: {
+                label?: string[];
+                /** @description Data filter field. Prefixes supported: > >= < <= @ ^ ! !@ !^ */
+                causationUrn?: string;
+                /** @description Data filter field. Prefixes supported: > >= < <= @ ^ ! !@ !^ */
+                created?: string;
+                /** @description Data filter field. Prefixes supported: > >= < <= @ ^ ! !@ !^ */
+                from?: string;
+                /** @description Data filter field. Prefixes supported: > >= < <= @ ^ ! !@ !^ */
+                id?: string;
+                /** @description Data filter field. Prefixes supported: > >= < <= @ ^ ! !@ !^ */
+                name?: string;
+                /** @description Data filter field. Prefixes supported: > >= < <= @ ^ ! !@ !^ */
+                to?: string;
+                /** @description Data filter field. Prefixes supported: > >= < <= @ ^ ! !@ !^ */
+                transactionTypeUrn?: string;
+                /** @description Data filter field. Prefixes supported: > >= < <= @ ^ ! !@ !^ */
+                transactionUrn?: string;
+                /** @description Data filter field. Prefixes supported: > >= < <= @ ^ ! !@ !^ */
+                updated?: string;
+                /** @description Data filter field. Prefixes supported: > >= < <= @ ^ ! !@ !^ */
+                urn?: string;
+                /** @description Sort field. For multi-field sort use comma separated values (or multiple query values) with '-' prefix for descending */
+                sort?: string;
+                /** @description Ascending sort order (overrides all fields in a multi-field sort) */
+                ascending?: string;
+                /** @description Descending sort order (overrides all fields in a multi-field sort) */
+                descending?: string;
+                /** @description The number of records to skip (max: 100,000). Unsuitable for bulk operations */
+                skip?: string;
+                /** @description The maximum number of records to return (max: 100) */
+                limit?: string;
+                /** @description Return a total count as well as items (adds extra database processing) */
+                count?: string;
+                /** @description Comma separated list of fields to return */
+                fields?: string;
+            };
+            header?: {
+                /** @description Server-side request timeout (milliseconds, or set a custom suffix like 10s) */
+                "Request-Timeout"?: string;
+            };
+            path: {
+                /** @description Transaction type reference: name, or full URN */
+                transactionTypeRef: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @description True if all matching items are included in the results */
+                        allItems?: boolean;
+                        /** @description Number of results returned */
+                        count?: number;
+                        /** @description Items returned by the query */
+                        items?: components["schemas"]["StateTransition"][];
+                    };
+                };
+            };
+        };
+    };
+    createStateTransition: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Server-side request timeout (milliseconds, or set a custom suffix like 10s) */
+                "Request-Timeout"?: string;
+            };
+            path: {
+                /** @description Transaction type reference: name, or full URN */
+                transactionTypeRef: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StateTransitionInput"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StateTransition"];
+                };
+            };
+        };
+    };
+    getStateTransition: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Server-side request timeout (milliseconds, or set a custom suffix like 10s) */
+                "Request-Timeout"?: string;
+            };
+            path: {
+                /** @description Transaction type reference: name, or full URN */
+                transactionTypeRef: string;
+                /** @description State transition reference: transaction:name, or full URN */
+                stateTransitionRef: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StateTransition"];
+                };
+            };
+        };
+    };
+    replaceStateTransition: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Server-side request timeout (milliseconds, or set a custom suffix like 10s) */
+                "Request-Timeout"?: string;
+            };
+            path: {
+                /** @description Transaction type reference: name, or full URN */
+                transactionTypeRef: string;
+                /** @description State transition reference: transaction:name, or full URN */
+                stateTransitionRef: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StateTransitionInput"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StateTransition"];
+                };
+            };
+            /** @description Success */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StateTransition"];
+                };
+            };
+        };
+    };
+    patchStateTransition: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Server-side request timeout (milliseconds, or set a custom suffix like 10s) */
+                "Request-Timeout"?: string;
+            };
+            path: {
+                /** @description Transaction type reference: name, or full URN */
+                transactionTypeRef: string;
+                /** @description State transition reference: transaction:name, or full URN */
+                stateTransitionRef: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StateTransitionInput"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StateTransition"];
+                };
+            };
+        };
+    };
+    aggregateStateTransition: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Server-side request timeout (milliseconds, or set a custom suffix like 10s) */
+                "Request-Timeout"?: string;
+            };
+            path: {
+                /** @description Transaction type reference: name, or full URN */
+                transactionTypeRef: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AggregateInput"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AggregateResult"];
+                };
+            };
+        };
+    };
+    queryStateTransition: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Server-side request timeout (milliseconds, or set a custom suffix like 10s) */
+                "Request-Timeout"?: string;
+            };
+            path: {
+                /** @description Transaction type reference: name, or full URN */
+                transactionTypeRef: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["QueryJSON"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @description True if all matching items are included in the results */
+                        allItems?: boolean;
+                        /** @description Number of results returned */
+                        count?: number;
+                        /** @description Items returned by the query */
+                        items?: components["schemas"]["StateTransition"][];
+                    };
+                };
+            };
+        };
+    };
     listStepOutcome: {
         parameters: {
             query?: {
@@ -16420,6 +16855,8 @@ export interface operations {
                 id?: string;
                 /** @description Data filter field. Prefixes supported: > >= < <= @ ^ ! !@ !^ */
                 name?: string;
+                /** @description Data filter field. Prefixes supported: > >= < <= @ ^ ! !@ !^ */
+                state?: string;
                 /** @description Data filter field. Prefixes supported: > >= < <= @ ^ ! !@ !^ */
                 status?: string;
                 /** @description Data filter field. Prefixes supported: > >= < <= @ ^ ! !@ !^ */
@@ -22113,6 +22550,8 @@ export type State = components["schemas"]["State"];
 export type StateArchival = components["schemas"]["StateArchival"];
 export type StateArchivalInput = components["schemas"]["StateArchivalInput"];
 export type StateInput = components["schemas"]["StateInput"];
+export type StateTransition = components["schemas"]["StateTransition"];
+export type StateTransitionInput = components["schemas"]["StateTransitionInput"];
 export type Step = components["schemas"]["Step"];
 export type StepInput = components["schemas"]["StepInput"];
 export type StepOutcome = components["schemas"]["StepOutcome"];

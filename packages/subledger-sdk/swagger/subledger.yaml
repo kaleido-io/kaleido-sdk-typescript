@@ -3949,10 +3949,11 @@ components:
           nullable: true
           type: object
         eventType:
-          description: 'The write that produced the event: transaction-accepted, transaction-outcome,
-            step-added, step-started, step-outcome, leg-added, condition-added or
-            condition-signaled'
+          description: 'The write that produced the event: transaction-created, transaction-accepted
+            (deprecated), transaction-outcome, step-added, step-started, step-outcome,
+            leg-added, condition-added, condition-signaled or state-transitioned'
           enum:
+          - transaction-created
           - transaction-accepted
           - transaction-outcome
           - step-added
@@ -3961,6 +3962,7 @@ components:
           - leg-added
           - condition-added
           - condition-signaled
+          - state-transitioned
           type: string
         id:
           description: Immutable integer primary key assigned by the database, providing
@@ -3968,11 +3970,12 @@ components:
           format: int64
           type: integer
         name:
-          description: 'Event name: the event type, then the member names it concerns'
+          description: 'Event name: the event type, then the names or ids of the members
+            it concerns'
           type: string
         subjectUrn:
           description: 'The subject the event is about: the transaction for a transaction
-            event, or the step, leg or condition it names'
+            or state transition event, or the step, leg or condition it names'
           type: string
         transactionTypeUrn:
           description: The transaction type the event is in, read-only and denormalized
@@ -5035,6 +5038,11 @@ components:
           type: array
         signals:
           $ref: '#/components/schemas/QueryJSON'
+        stateTransitions:
+          description: Queries for state transitions, per type
+          items:
+            $ref: '#/components/schemas/TransactionTypeQuery'
+          type: array
         stepOutcomes:
           description: Queries for step outcomes, per type
           items:
@@ -5145,6 +5153,27 @@ components:
                 $ref: '#/components/schemas/Signal'
               type: array
           type: object
+        stateTransitions:
+          description: State transitions matching each query
+          items:
+            description: State transitions matching each query
+            properties:
+              allItems:
+                description: True if all matching items are included in the results
+                type: boolean
+              count:
+                description: Number of results returned
+                type: integer
+              items:
+                description: Items returned by the query
+                items:
+                  $ref: '#/components/schemas/StateTransition'
+                type: array
+              transactionTypeUrn:
+                description: The full URN of the transaction type the query read
+                type: string
+            type: object
+          type: array
         stepOutcomes:
           description: Step outcomes matching each query
           items:
@@ -5380,6 +5409,47 @@ components:
           - updateStrategy
           - items
           type: object
+        stateTransitions:
+          description: State transitions to record, per type, applied in the order
+            given
+          items:
+            description: State transitions to record, per type, applied in the order
+              given
+            properties:
+              items:
+                description: The items of this entity type to upsert
+                items:
+                  $ref: '#/components/schemas/StateTransitionInput'
+                type: array
+              labelStrategy:
+                description: 'Label write strategy for this entity type: create_or_update
+                  or create_or_ignore. Required when any item in the section carries
+                  labels'
+                enum:
+                - create_or_update
+                - create_or_ignore
+                type: string
+              options:
+                $ref: '#/components/schemas/BulkEntityOptions'
+              transactionTypeUrn:
+                description: The transaction type every item of this section is written
+                  under - a ref or full URN. Refs inside the items are read relative
+                  to it
+                type: string
+              updateStrategy:
+                description: 'Row write strategy for this entity type: create_only,
+                  create_or_ignore, or create_or_replace (required)'
+                enum:
+                - create_only
+                - create_or_ignore
+                - create_or_replace
+                type: string
+            required:
+            - transactionTypeUrn
+            - updateStrategy
+            - items
+            type: object
+          type: array
         stepOutcomes:
           description: Step outcomes to record, per type
           items:
@@ -5674,6 +5744,37 @@ components:
           type: array
         signals:
           $ref: '#/components/schemas/SignalsResult'
+        stateTransitions:
+          description: Results of state transition writes
+          items:
+            description: Results of state transition writes
+            properties:
+              created:
+                description: URNs of rows that were created
+                items:
+                  $ref: '#/components/schemas/URN'
+                type: array
+              ignored:
+                description: URNs of rows that were ignored due to conflict
+                items:
+                  $ref: '#/components/schemas/URN'
+                type: array
+              rows:
+                description: Rows written to the database
+                items:
+                  $ref: '#/components/schemas/StateTransition'
+                type: array
+              transactionTypeUrn:
+                description: The full URN of the transaction type the section was
+                  written under
+                type: string
+              updated:
+                description: URNs of rows that were updated
+                items:
+                  $ref: '#/components/schemas/URN'
+                type: array
+            type: object
+          type: array
         stepOutcomes:
           description: Results of step outcome writes
           items:
@@ -7845,6 +7946,112 @@ components:
       - name
       - locator
       type: object
+    StateTransition:
+      description: Items returned by the query
+      properties:
+        causationUrn:
+          description: URN of the reason for the move (immutable). Recorded, never
+            resolved
+          nullable: true
+          type: string
+        created:
+          $ref: '#/components/schemas/FFTime'
+        from:
+          description: 'The state the transaction moves from (immutable): its current
+            state, or omitted for its first move. A different value is refused with
+            a conflict'
+          nullable: true
+          type: string
+        id:
+          description: Immutable integer primary key assigned by the database, providing
+            stable ordering and paging cursors
+          format: int64
+          type: integer
+        info:
+          additionalProperties: true
+          description: Additional descriptive information, stored verbatim and never
+            interpreted by the service
+          nullable: true
+          type: object
+        labels:
+          additionalProperties:
+            description: Key-value labels attached to the resource. Indexed and filterable
+            type: string
+          description: Key-value labels attached to the resource. Indexed and filterable
+          type: object
+        name:
+          description: Unique name of the state transition within its transaction
+            (URN segment). A move named after its cause is recorded once, however
+            often the cause is redelivered
+          type: string
+        to:
+          description: The state the transaction moves to (required, immutable)
+          type: string
+        transactionTypeUrn:
+          description: The transaction type the state transition is in, read-only
+            and denormalized from its transaction
+          type: string
+        transactionUrn:
+          description: The transaction the state transition belongs to - a reference
+            or full URN (immutable)
+          type: string
+        updated:
+          $ref: '#/components/schemas/FFTime'
+        urn:
+          description: Canonical URN of the resource
+          type: string
+      required:
+      - id
+      - urn
+      - created
+      - updated
+      - transactionTypeUrn
+      - transactionUrn
+      - name
+      - to
+      type: object
+    StateTransitionInput:
+      description: The items of this entity type to upsert
+      properties:
+        causationUrn:
+          description: URN of the reason for the move (immutable). Recorded, never
+            resolved
+          nullable: true
+          type: string
+        from:
+          description: 'The state the transaction moves from (immutable): its current
+            state, or omitted for its first move. A different value is refused with
+            a conflict'
+          nullable: true
+          type: string
+        info:
+          additionalProperties: true
+          description: Additional descriptive information, stored verbatim and never
+            interpreted by the service
+          nullable: true
+          type: object
+        labels:
+          additionalProperties:
+            description: Key-value labels attached to the resource. Indexed and filterable
+            type: string
+          description: Key-value labels attached to the resource. Indexed and filterable
+          type: object
+        name:
+          description: Unique name of the state transition within its transaction
+            (URN segment). A move named after its cause is recorded once, however
+            often the cause is redelivered
+          type: string
+        to:
+          description: The state the transaction moves to (required, immutable)
+          type: string
+        transactionUrn:
+          description: The transaction the state transition belongs to - a reference
+            or full URN (immutable)
+          type: string
+      required:
+      - name
+      - to
+      type: object
     Step:
       description: Items returned by the query
       properties:
@@ -9289,6 +9496,17 @@ components:
           type: string
         outcome:
           $ref: '#/components/schemas/TransactionOutcome'
+        state:
+          description: 'Lifecycle state: set by the first state transition and moved
+            by each later one (read-only)'
+          nullable: true
+          type: string
+        stateTransitions:
+          description: Every state transition in the order written, when the read
+            asks for children
+          items:
+            $ref: '#/components/schemas/StateTransition'
+          type: array
         status:
           description: 'Lifecycle status: active until a transaction outcome is written
             for it, then completed or failed (read-only)'
@@ -19150,6 +19368,365 @@ paths:
           description: Success
       tags:
       - 'Lifecycle: Legs'
+  /lifecycle/transaction-types/{transactionTypeRef}/state-transitions:
+    get:
+      description: List state transitions
+      operationId: listStateTransition
+      parameters:
+      - description: 'Transaction type reference: name, or full URN'
+        in: path
+        name: transactionTypeRef
+        required: true
+        schema:
+          type: string
+      - in: query
+        name: label
+        schema:
+          items:
+            type: string
+          type: array
+      - description: Server-side request timeout (milliseconds, or set a custom suffix
+          like 10s)
+        in: header
+        name: Request-Timeout
+        schema:
+          default: 2m0s
+          type: string
+      - description: 'Data filter field. Prefixes supported: > >= < <= @ ^ ! !@ !^'
+        in: query
+        name: causationUrn
+        schema:
+          type: string
+      - description: 'Data filter field. Prefixes supported: > >= < <= @ ^ ! !@ !^'
+        in: query
+        name: created
+        schema:
+          type: string
+      - description: 'Data filter field. Prefixes supported: > >= < <= @ ^ ! !@ !^'
+        in: query
+        name: from
+        schema:
+          type: string
+      - description: 'Data filter field. Prefixes supported: > >= < <= @ ^ ! !@ !^'
+        in: query
+        name: id
+        schema:
+          type: string
+      - description: 'Data filter field. Prefixes supported: > >= < <= @ ^ ! !@ !^'
+        in: query
+        name: name
+        schema:
+          type: string
+      - description: 'Data filter field. Prefixes supported: > >= < <= @ ^ ! !@ !^'
+        in: query
+        name: to
+        schema:
+          type: string
+      - description: 'Data filter field. Prefixes supported: > >= < <= @ ^ ! !@ !^'
+        in: query
+        name: transactionTypeUrn
+        schema:
+          type: string
+      - description: 'Data filter field. Prefixes supported: > >= < <= @ ^ ! !@ !^'
+        in: query
+        name: transactionUrn
+        schema:
+          type: string
+      - description: 'Data filter field. Prefixes supported: > >= < <= @ ^ ! !@ !^'
+        in: query
+        name: updated
+        schema:
+          type: string
+      - description: 'Data filter field. Prefixes supported: > >= < <= @ ^ ! !@ !^'
+        in: query
+        name: urn
+        schema:
+          type: string
+      - description: Sort field. For multi-field sort use comma separated values (or
+          multiple query values) with '-' prefix for descending
+        in: query
+        name: sort
+        schema:
+          type: string
+      - description: Ascending sort order (overrides all fields in a multi-field sort)
+        in: query
+        name: ascending
+        schema:
+          type: string
+      - description: Descending sort order (overrides all fields in a multi-field
+          sort)
+        in: query
+        name: descending
+        schema:
+          type: string
+      - description: 'The number of records to skip (max: 100,000). Unsuitable for
+          bulk operations'
+        in: query
+        name: skip
+        schema:
+          type: string
+      - description: 'The maximum number of records to return (max: 100)'
+        in: query
+        name: limit
+        schema:
+          example: "25"
+          type: string
+      - description: Return a total count as well as items (adds extra database processing)
+        in: query
+        name: count
+        schema:
+          type: string
+      - description: Comma separated list of fields to return
+        in: query
+        name: fields
+        schema:
+          type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                properties:
+                  allItems:
+                    description: True if all matching items are included in the results
+                    type: boolean
+                  count:
+                    description: Number of results returned
+                    type: integer
+                  items:
+                    description: Items returned by the query
+                    items:
+                      $ref: '#/components/schemas/StateTransition'
+                    type: array
+                type: object
+          description: Success
+      tags:
+      - 'Lifecycle: State Transitions'
+    post:
+      description: Move a transaction's state
+      operationId: createStateTransition
+      parameters:
+      - description: 'Transaction type reference: name, or full URN'
+        in: path
+        name: transactionTypeRef
+        required: true
+        schema:
+          type: string
+      - description: Server-side request timeout (milliseconds, or set a custom suffix
+          like 10s)
+        in: header
+        name: Request-Timeout
+        schema:
+          default: 2m0s
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StateTransitionInput'
+        required: true
+      responses:
+        "201":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StateTransition'
+          description: Success
+      tags:
+      - 'Lifecycle: State Transitions'
+  /lifecycle/transaction-types/{transactionTypeRef}/state-transitions/{stateTransitionRef}:
+    get:
+      description: Get a state transition
+      operationId: getStateTransition
+      parameters:
+      - description: 'Transaction type reference: name, or full URN'
+        in: path
+        name: transactionTypeRef
+        required: true
+        schema:
+          type: string
+      - description: 'State transition reference: transaction:name, or full URN'
+        in: path
+        name: stateTransitionRef
+        required: true
+        schema:
+          type: string
+      - description: Server-side request timeout (milliseconds, or set a custom suffix
+          like 10s)
+        in: header
+        name: Request-Timeout
+        schema:
+          default: 2m0s
+          type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StateTransition'
+          description: Success
+      tags:
+      - 'Lifecycle: State Transitions'
+    patch:
+      description: Update a state transition's info or labels
+      operationId: patchStateTransition
+      parameters:
+      - description: 'Transaction type reference: name, or full URN'
+        in: path
+        name: transactionTypeRef
+        required: true
+        schema:
+          type: string
+      - description: 'State transition reference: transaction:name, or full URN'
+        in: path
+        name: stateTransitionRef
+        required: true
+        schema:
+          type: string
+      - description: Server-side request timeout (milliseconds, or set a custom suffix
+          like 10s)
+        in: header
+        name: Request-Timeout
+        schema:
+          default: 2m0s
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StateTransitionInput'
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StateTransition'
+          description: Success
+      tags:
+      - 'Lifecycle: State Transitions'
+    put:
+      description: Move a transaction's state, or restate a state transition's info
+      operationId: replaceStateTransition
+      parameters:
+      - description: 'Transaction type reference: name, or full URN'
+        in: path
+        name: transactionTypeRef
+        required: true
+        schema:
+          type: string
+      - description: 'State transition reference: transaction:name, or full URN'
+        in: path
+        name: stateTransitionRef
+        required: true
+        schema:
+          type: string
+      - description: Server-side request timeout (milliseconds, or set a custom suffix
+          like 10s)
+        in: header
+        name: Request-Timeout
+        schema:
+          default: 2m0s
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StateTransitionInput'
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StateTransition'
+          description: Success
+        "201":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StateTransition'
+          description: Success
+      tags:
+      - 'Lifecycle: State Transitions'
+  /lifecycle/transaction-types/{transactionTypeRef}/state-transitions/aggregate:
+    post:
+      description: Aggregate state transitions
+      operationId: aggregateStateTransition
+      parameters:
+      - description: 'Transaction type reference: name, or full URN'
+        in: path
+        name: transactionTypeRef
+        required: true
+        schema:
+          type: string
+      - description: Server-side request timeout (milliseconds, or set a custom suffix
+          like 10s)
+        in: header
+        name: Request-Timeout
+        schema:
+          default: 2m0s
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AggregateInput'
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AggregateResult'
+          description: Success
+      tags:
+      - 'Lifecycle: State Transitions'
+  /lifecycle/transaction-types/{transactionTypeRef}/state-transitions/query:
+    post:
+      description: Query state transitions
+      operationId: queryStateTransition
+      parameters:
+      - description: 'Transaction type reference: name, or full URN'
+        in: path
+        name: transactionTypeRef
+        required: true
+        schema:
+          type: string
+      - description: Server-side request timeout (milliseconds, or set a custom suffix
+          like 10s)
+        in: header
+        name: Request-Timeout
+        schema:
+          default: 2m0s
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/QueryJSON'
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                properties:
+                  allItems:
+                    description: True if all matching items are included in the results
+                    type: boolean
+                  count:
+                    description: Number of results returned
+                    type: integer
+                  items:
+                    description: Items returned by the query
+                    items:
+                      $ref: '#/components/schemas/StateTransition'
+                    type: array
+                type: object
+          description: Success
+      tags:
+      - 'Lifecycle: State Transitions'
   /lifecycle/transaction-types/{transactionTypeRef}/step-outcomes:
     get:
       description: List step outcomes
@@ -20599,6 +21176,11 @@ paths:
       - description: 'Data filter field. Prefixes supported: > >= < <= @ ^ ! !@ !^'
         in: query
         name: name
+        schema:
+          type: string
+      - description: 'Data filter field. Prefixes supported: > >= < <= @ ^ ! !@ !^'
+        in: query
+        name: state
         schema:
           type: string
       - description: 'Data filter field. Prefixes supported: > >= < <= @ ^ ! !@ !^'

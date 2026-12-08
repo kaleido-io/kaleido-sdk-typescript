@@ -15,10 +15,8 @@
 // limitations under the License.
 
 export {
-  EXPECTED_STATES_LABEL,
-  PLANNED_STEPS_LABEL,
-  PREVIOUS_STATES_LABEL,
-  STATE_LABEL,
+  STEP_STATE_LABEL,
+  StateTransitionInfo,
   StateMachine,
   canComplete,
   concludeStep,

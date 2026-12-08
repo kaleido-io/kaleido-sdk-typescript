@@ -15,6 +15,7 @@
 // limitations under the License.
 import { root } from "@kaleido-io/core-sdk/kurn";
 import { newLogger } from "@kaleido-io/core-sdk/log";
+import { z } from "zod";
 import { BulkUpsertBuilder, type IBulkUpsertClient } from "../bulk-upsert-builder.js";
 import type {
   BulkUpsertInput,
@@ -42,19 +43,21 @@ export type SubledgerReader = Pick<SubledgerClient, "bulkQuery">;
 export type SubledgerWriter = Pick<SubledgerClient, "bulkUpsert">;
 
 // ---------------------------------------------------------------------------
-// Labels the machine writes
+// What the machine records
 
-/** The label that holds the state of a transaction, and the state each step was added in. */
-export const STATE_LABEL = "state";
+/** The step label that holds the state the step was added in. */
+export const STEP_STATE_LABEL = "state";
 
-/** The transaction label that holds the states expected to follow its current state, comma-separated. */
-export const EXPECTED_STATES_LABEL = "expectedStates";
-
-/** The transaction label that holds the states it has left, in order, comma-separated. */
-export const PREVIOUS_STATES_LABEL = "previousStates";
-
-/** The transaction label that holds the steps chosen for it in its current state, in order, comma-separated. */
-export const PLANNED_STEPS_LABEL = "plannedSteps";
+/** The info the machine writes on each state transition. */
+export const StateTransitionInfo = z.object({
+  /** Where the transition that made the move sits in the definition: `initial`, `then`, or a path such as `stepOutcome.report`. */
+  path: z.string(),
+  /** The steps chosen on entering the state, in the order they run. */
+  plannedSteps: z.array(z.string()),
+  /** The states expected to follow the state entered. */
+  expectedStates: z.array(z.string()),
+});
+export type StateTransitionInfo = z.infer<typeof StateTransitionInfo>;
 
 // ---------------------------------------------------------------------------
 // Definitions
@@ -331,7 +334,7 @@ export interface Pass {
 
 /** Move to `state`, writing `outcome` when it is a final state. */
 export function go(state: string, outcome?: TransactionOutcomeDef): Go {
-  return { action: "go", state, ...(outcome && { outcome }) };
+  return { action: "go", state, outcome };
 }
 
 /** Keep the current state. */
@@ -374,6 +377,13 @@ export function concludeStep<Config>(
       },
     ],
   });
+}
+
+/** Chooses the steps a state runs, in order: those without a `when`, and those whose `when` agrees. */
+function chooseSteps<Config>(stateDef: SimpleStateDef<Config>, input: WhenInput): string[] {
+  return (stateDef.steps ?? [])
+    .filter((step) => typeof step === "string" || !step.when || step.when(input))
+    .map(stepNameOf);
 }
 
 /** The name of a step a state declares. */
@@ -519,6 +529,12 @@ export interface EvaluationResult {
   body: BulkUpsertInput;
 }
 
+/** A transition's input as read, before the machine adds the updated transaction. */
+type ReadInput = Omit<TransitionInput, "updatedTransaction">;
+
+/** A move to another state: the state it leaves, if any, and the path of the transition that made it. */
+type Move = Go & { from?: string; path: string };
+
 /** Define a transaction type's state machine. `Config` is the type of the handler's config. */
 export function stateMachine<Config = unknown>(def: StateMachineDef<Config>): StateMachine<Config> {
   return new StateMachine(def);
@@ -662,13 +678,13 @@ export class StateMachine<Config = unknown> {
     event: LifecycleEvent,
     signal?: Signal,
   ): Promise<EvaluationResult | undefined> {
-    const recorded = transaction.labels?.[STATE_LABEL];
+    const recorded = transaction.state ?? undefined;
     if (recorded === undefined) {
       return event.eventType === "transaction-accepted" && transaction.status === "active"
         ? this.start(ctx, transaction, event)
         : undefined;
     }
-    const input: Moment = { transaction, state: recorded, event, signal };
+    const input: ReadInput = { transaction, state: recorded, event, signal };
     if (this.finalStatus.has(input.state)) {
       return undefined; // no transition from final states
     }
@@ -684,7 +700,7 @@ export class StateMachine<Config = unknown> {
         ? { from: recorded, to: recorded, body: builder.toBulkUpsert() }
         : undefined;
     }
-    const to = await this.enter(ctx, builder, input, { ...after, from: recorded });
+    const to = await this.enter(ctx, builder, input, after);
     return { from: recorded, to, body: builder.toBulkUpsert() };
   }
 
@@ -701,7 +717,12 @@ export class StateMachine<Config = unknown> {
         `The initial transition must go to one of ${this.initial.to.join(", ")}; returned ${JSON.stringify(next)}`,
       );
     }
-    const to = await this.enter(ctx, builder, { transaction, state: next.state, event }, next);
+    const to = await this.enter(
+      ctx,
+      builder,
+      { transaction, state: next.state, event },
+      { ...next, path: "initial" },
+    );
     return { from: undefined, to, body: builder.toBulkUpsert() };
   }
 
@@ -713,8 +734,8 @@ export class StateMachine<Config = unknown> {
    */
   private async transition(
     ctx: EvaluationContext<Config>,
-    input: Moment,
-  ): Promise<{ builder: BulkUpsertBuilder; next: Go | Stay }> {
+    input: ReadInput,
+  ): Promise<{ builder: BulkUpsertBuilder; next: Move | Stay }> {
     const candidates = [
       ...transitionsFor(this.byState.get(input.state)!, input),
       ...transitionsFor(this.anyState, input),
@@ -729,13 +750,16 @@ export class StateMachine<Config = unknown> {
     return { builder: transitionBuilder(), next: stay() };
   }
 
-  /** Run one transition, with the transaction as the builder has updated it. A `go` to a state outside its `to` list is an error. */
+  /**
+   * Run one transition, with the transaction as the builder has updated it.
+   */
   private async run(
     ctx: EvaluationContext<Config>,
     builder: BulkUpsertBuilder,
-    input: Moment,
-    { path, to, run }: Transition<Config>,
-  ): Promise<Next> {
+    input: ReadInput,
+    transition: Transition<Config>,
+  ): Promise<Move | Stay | Pass> {
+    const { path, to, run } = transition;
     const updatedTransaction = updatedTransactionOf(input.transaction, builder);
     const next = await run({ ...ctx, builder, def: this.def }, { ...input, updatedTransaction });
     if (next.action === "go" && next.state !== input.state && !to.includes(next.state)) {
@@ -743,62 +767,67 @@ export class StateMachine<Config = unknown> {
         `State ${input.state} ${path}: went to ${next.state}, which is not in its to: ${to.join(", ")}`,
       );
     }
-    return next;
+    return next.action === "go" ? { ...next, from: input.state, path } : next;
   }
 
   /**
    * When the event is the completed outcome of one of the steps chosen in
-   * the current state, add the next chosen step, or after the last run the
-   * state's `then`. Returns what `then` returned, if it ran.
+   * the current state, proceed to the step after it.
    */
   private async advance(
     ctx: EvaluationContext<Config>,
     builder: BulkUpsertBuilder,
-    input: Moment,
-  ): Promise<Next | undefined> {
+    input: ReadInput,
+  ): Promise<Move | Stay | Pass | undefined> {
     const { transaction, state, event } = input;
     if (event.eventType !== "step-outcome") {
       return undefined;
     }
     const step = transaction.steps?.find((s) => s.urn === event.subjectUrn);
-    const planned = listOf(transaction.labels?.[PLANNED_STEPS_LABEL]);
-    const at = step ? planned.indexOf(step.name) : -1;
-    if (step?.status !== "completed" || step.labels?.[STATE_LABEL] !== state || at < 0) {
+    const plannedSteps = plannedStepsOf(transaction);
+    const at = step ? plannedSteps.indexOf(step.name) : -1;
+    if (step?.status !== "completed" || step.labels?.[STEP_STATE_LABEL] !== state || at < 0) {
       return undefined;
     }
-    if (at + 1 < planned.length) {
-      await this.writeStep(ctx, builder, input, state, planned[at + 1]);
-      return undefined;
-    }
-    return this.runThen(ctx, builder, input);
-  }
-
-  /** Run the state's `then`; a pass is a stay. */
-  private async runThen(
-    ctx: EvaluationContext<Config>,
-    builder: BulkUpsertBuilder,
-    input: Moment,
-  ): Promise<Next> {
-    const [then] = thenOf(simpleStateOf(this.def, input.state)!);
-    return this.run(ctx, builder, input, then);
+    return this.proceed(ctx, builder, input, plannedSteps, at + 1);
   }
 
   /**
-   * Enter the state a move goes to, and each state passed through from it:
-   * a state whose steps are all left out by their `when`s runs its `then` on
-   * entry. Labels the transaction once, for the state it ends in, and adds
-   * that state's first chosen step, or concludes the transaction for a final
-   * state. Returns the state it ends in.
+   * Add the step at `index` of the steps chosen in the current state, or
+   * after the last, run the state's `then`. A state with no `then` waits.
+   * Returns what `then` returned, if it ran.
+   */
+  private async proceed(
+    ctx: EvaluationContext<Config>,
+    builder: BulkUpsertBuilder,
+    input: ReadInput,
+    plannedSteps: string[],
+    index: number,
+  ): Promise<Move | Stay | Pass> {
+    if (index < plannedSteps.length) {
+      await this.writeStep(ctx, builder, input, input.state, plannedSteps[index]);
+      return stay();
+    }
+    const [then] = thenOf(simpleStateOf(this.def, input.state)!);
+    return then ? this.run(ctx, builder, input, then) : stay();
+  }
+
+  /**
+   * Enter the state a move goes to, recording a state transition for the
+   * move. Then, by the state:
+   * - a final state concludes the transaction;
+   * - any other state proceeds from its first chosen step: it adds that
+   *   step, or when its `when`s choose none, runs its `then`.
+   * Returns the state the transaction ends in.
    */
   private async enter(
     ctx: EvaluationContext<Config>,
     builder: BulkUpsertBuilder,
-    input: Moment,
-    first: Go & { from?: string },
+    input: ReadInput,
+    move: Move,
   ): Promise<string> {
     const { transaction, event, signal } = input;
-    let previousStates = listOf(transaction.labels?.[PREVIOUS_STATES_LABEL]);
-    let move = first;
+    let previousStates = previousStatesOf(transaction);
     for (let passed = 0; ; passed++) {
       if (passed > this.byState.size) {
         throw new Error(`${transaction.urn} passed through more states than the machine has`);
@@ -809,7 +838,7 @@ export class StateMachine<Config = unknown> {
       }
       const status = this.finalStatus.get(state);
       if (status) {
-        this.label(builder, transaction, state, previousStates, []);
+        this.recordMove(builder, input, move, []);
         this.conclude(builder, input, status, outcome);
         return state;
       }
@@ -818,59 +847,56 @@ export class StateMachine<Config = unknown> {
       }
       const stateDef = simpleStateOf(this.def, state)!;
       const updatedTransaction = updatedTransactionOf(transaction, builder);
-      const planned = (stateDef.steps ?? [])
-        .filter(
-          (step) =>
-            typeof step === "string" ||
-            !step.when ||
-            step.when({ transaction, updatedTransaction, from, previousStates }),
-        )
-        .map(stepNameOf);
-      const here: Moment = { transaction, state, event, signal };
-      if (planned.length > 0 || stateDef.then === undefined) {
-        this.label(builder, transaction, state, previousStates, planned);
-        if (planned.length > 0) {
-          await this.writeStep(ctx, builder, here, state, planned[0]);
-        }
-        return state;
-      }
-      const next = await this.runThen(ctx, builder, here);
+      const plannedSteps = chooseSteps(stateDef, {
+        transaction,
+        updatedTransaction,
+        from,
+        previousStates,
+      });
+      this.recordMove(builder, input, move, plannedSteps);
+      const here: ReadInput = { transaction, state, event, signal };
+      const next = await this.proceed(ctx, builder, here, plannedSteps, 0);
       if (next.action !== "go" || next.state === state) {
-        this.label(builder, transaction, state, previousStates, []);
         return state;
       }
-      move = { ...next, from: state };
+      move = next;
     }
   }
 
-  /** Label the transaction with its state, the states it has left, the states expected to follow, and its chosen steps. */
-  private label(
+  /**
+   * Record one move of the transaction's state, named after the event and
+   * the state it goes to, and caused by the event. Its info holds the path
+   * of the transition that made the move, the steps chosen on entry and the
+   * states expected to follow.
+   */
+  private recordMove(
     builder: BulkUpsertBuilder,
-    transaction: Transaction,
-    state: string,
-    previousStates: string[],
+    input: ReadInput,
+    move: Move,
     plannedSteps: string[],
   ) {
-    const expected =
+    const { transaction, event } = input;
+    const { state, from, path } = move;
+    const expectedStates =
       this.def.options?.expectedStates?.({
         definition: this.def,
         state,
         transaction,
         updatedTransaction: updatedTransactionOf(transaction, builder),
       }) ?? findExpectedStates(this.def, state);
+    const info: StateTransitionInfo = { path, plannedSteps, expectedStates };
     builder.lifecycle.add({
-      transactions: [
+      stateTransitions: [
         {
           transactionTypeUrn: transaction.transactionTypeUrn,
           items: [
             {
-              name: transaction.name,
-              labels: {
-                [STATE_LABEL]: state,
-                [PREVIOUS_STATES_LABEL]: previousStates.join(","),
-                [EXPECTED_STATES_LABEL]: expected.join(","),
-                [PLANNED_STEPS_LABEL]: plannedSteps.join(","),
-              },
+              name: `${event.name}.${state}`,
+              transactionUrn: transaction.urn,
+              from,
+              to: state,
+              causationUrn: event.urn,
+              info,
             },
           ],
         },
@@ -881,10 +907,11 @@ export class StateMachine<Config = unknown> {
   /** Conclude the transaction with `status` and the move's outcome, caused by the event unless the outcome names its cause. */
   private conclude(
     builder: BulkUpsertBuilder,
-    { transaction, event }: Moment,
+    input: ReadInput,
     status: TransactionOutcomeInput["status"],
     outcome: TransactionOutcomeDef | undefined,
   ) {
+    const { transaction, event } = input;
     builder.lifecycle.add({
       transactionOutcomes: [
         {
@@ -911,7 +938,7 @@ export class StateMachine<Config = unknown> {
   private async writeStep(
     ctx: EvaluationContext<Config>,
     builder: BulkUpsertBuilder,
-    input: Moment,
+    input: ReadInput,
     state: string,
     name: string,
   ) {
@@ -920,10 +947,10 @@ export class StateMachine<Config = unknown> {
       throw new Error(`Step ${name} is not one of the steps of state ${state}`);
     }
     const { transaction, event } = input;
-    const planned = transaction.steps?.find((s) => s.name === name);
-    if (planned && planned.labels?.[STATE_LABEL] !== state) {
+    const added = transaction.steps?.find((s) => s.name === name);
+    if (added && added.labels?.[STEP_STATE_LABEL] !== state) {
       throw new Error(
-        `Step ${name} was added in state ${planned.labels?.[STATE_LABEL]}; it cannot be added again in ${state}`,
+        `Step ${name} was added in state ${added.labels?.[STEP_STATE_LABEL]}; it cannot be added again in ${state}`,
       );
     }
     const own =
@@ -957,8 +984,8 @@ export class StateMachine<Config = unknown> {
             {
               name: step.name,
               transactionUrn: transaction.urn,
-              labels: { ...labels, [STATE_LABEL]: state },
-              ...(info !== undefined && { info }),
+              labels: { ...labels, [STEP_STATE_LABEL]: state },
+              info,
             },
           ],
         },
@@ -1075,9 +1102,13 @@ export async function readTransaction(
           limit: 1,
         },
       ],
-      ...(event.eventType === "condition-signaled" && signalKey
-        ? { signals: { equal: [{ field: "idempotencyKey", value: signalKey }], limit: 1 } }
-        : {}),
+      signals:
+        event.eventType === "condition-signaled" && signalKey
+          ? {
+              equal: [{ field: "idempotencyKey", value: signalKey }],
+              limit: 1,
+            }
+          : undefined,
     },
     options: { includeChildren: true },
   });
@@ -1176,7 +1207,7 @@ function subjectNameOf(event: LifecycleEvent): string {
  */
 function transitionsFor<Config>(
   transitions: Transitions<Config>,
-  input: Moment,
+  input: ReadInput,
 ): Transition<Config>[] {
   const { transaction, state, event } = input;
   switch (event.eventType) {
@@ -1188,7 +1219,7 @@ function transitionsFor<Config>(
     case "step-outcome": {
       const subject = subjectNameOf(event);
       const step = transaction.steps?.find((s) => s.urn === event.subjectUrn);
-      const failed = step?.status === "failed" && step.labels?.[STATE_LABEL] === state;
+      const failed = step?.status === "failed" && step.labels?.[STEP_STATE_LABEL] === state;
       return [subject, ANY_STEP]
         .flatMap((key) => [
           failed ? transitions.stepFailed[key] : undefined,
@@ -1204,9 +1235,18 @@ function transitionsFor<Config>(
 // ---------------------------------------------------------------------------
 // Internals
 
-/** The items of a comma-separated label; none for an unset or empty one. */
-function listOf(label: string | undefined): string[] {
-  return label ? label.split(",") : [];
+/**
+ * The steps chosen on entering the transaction's current state, from its
+ * last state transition.
+ */
+function plannedStepsOf(transaction: Transaction): string[] {
+  const entered = transaction.stateTransitions?.at(-1);
+  return entered ? StateTransitionInfo.parse(entered.info).plannedSteps : [];
+}
+
+/** The previous states of a transaction, in the order its transitions record them. */
+function previousStatesOf(transaction: Transaction): string[] {
+  return (transaction.stateTransitions ?? []).flatMap((t) => (t.from ? [t.from] : []));
 }
 
 /**
@@ -1234,9 +1274,6 @@ function checkTransitions<Config>(
     }
   }
 }
-
-/** A transition's input before the machine adds the updated transaction. */
-type Moment = Omit<TransitionInput, "updatedTransaction">;
 
 /**
  * The transaction's labels and leg names as read, with the labels and legs

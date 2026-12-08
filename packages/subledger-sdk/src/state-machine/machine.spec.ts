@@ -58,8 +58,26 @@ const record = (extra: Partial<Transaction> = {}): Transaction => ({
   steps: [],
   ...extra,
 });
-const inState = (state: string, extra: Partial<Transaction> = {}) =>
-  record({ labels: { state }, ...extra });
+const inState = (state: string, extra: Partial<Transaction> = {}) => record({ state, ...extra });
+/** The state transitions of a transaction moved through `states`, in order, from its first */
+const movedThrough = (
+  states: string[],
+  plannedSteps: string[] = [],
+): Transaction["stateTransitions"] =>
+  states.map((to, i) => ({
+    ...assigned,
+    urn: `${TX}:statetransition=m${i}`,
+    name: `m${i}`,
+    transactionTypeUrn: TYPE,
+    transactionUrn: TX,
+    ...(i > 0 ? { from: states[i - 1] } : {}),
+    to,
+    info: {
+      path: i > 0 ? "then" : "initial",
+      plannedSteps: i === states.length - 1 ? plannedSteps : [],
+      expectedStates: [],
+    },
+  }));
 const event = (name: string, subject = TX): LifecycleEvent => ({
   ...assigned,
   urn: `${TX}:event=${name}`,
@@ -86,6 +104,9 @@ const statusOf = ({ transaction, event }: { transaction: Transaction; event: Lif
 
 type Body = { body: BulkUpsertInput } | undefined;
 const labelsOf = (result: Body) => result?.body.lifecycle?.transactions?.[0].items[0].labels;
+const movesOf = (result: Body) =>
+  (result?.body.lifecycle?.stateTransitions ?? []).flatMap((s) => s.items);
+const infoOf = (result: Body) => movesOf(result).at(-1)?.info;
 const stepsOf = (result: Body) =>
   (result?.body.lifecycle?.steps ?? []).flatMap((s) => s.items.map((i) => i.name));
 const outcomesOf = (result: Body) =>
@@ -255,7 +276,7 @@ describe("step outcomes", () => {
     const result = await machine.evaluate(
       ctx,
       inState("a", {
-        labels: { state: "a", plannedSteps: "x,y" },
+        stateTransitions: movedThrough(["a"], ["x", "y"]),
         steps: [step("x", "a", "completed")],
       }),
       outcome("x"),
@@ -356,7 +377,14 @@ describe("evaluate", () => {
     },
   });
   const planned = (state: string, plannedSteps: string, steps: Step[], previousStates = "") =>
-    record({ labels: { state, plannedSteps, previousStates }, steps });
+    record({
+      state,
+      stateTransitions: movedThrough(
+        [...previousStates.split(",").filter(Boolean), state],
+        plannedSteps.split(",").filter(Boolean),
+      ),
+      steps,
+    });
 
   it("ignores the transaction-accepted event of a transaction that has concluded", async () => {
     const concluded = record({ status: "completed" });
@@ -366,11 +394,23 @@ describe("evaluate", () => {
   it("enters the initial state on a transaction's first evaluation, adding its first step", async () => {
     const result = await machine.evaluate(ctx, record(), event("transaction-accepted"));
     expect(result).toMatchObject({ from: undefined, to: "received" });
-    expect(labelsOf(result)).toEqual({
-      state: "received",
-      previousStates: "",
-      expectedStates: "accepted,completed",
-      plannedSteps: "check",
+    expect(movesOf(result)).toEqual([
+      {
+        name: "transaction-accepted.received",
+        transactionUrn: TX,
+        to: "received",
+        causationUrn: `${TX}:event=transaction-accepted`,
+        info: {
+          path: "initial",
+          plannedSteps: ["check"],
+          expectedStates: ["accepted", "completed"],
+        },
+      },
+    ]);
+    expect(labelsOf(result)).toBeUndefined();
+    expect(infoOf(result)).toMatchObject({
+      expectedStates: ["accepted", "completed"],
+      plannedSteps: ["check"],
     });
     expect(result!.body.lifecycle?.steps).toEqual([
       {
@@ -397,7 +437,8 @@ describe("evaluate", () => {
     });
     const result = await started.evaluate(ctx, record(), event("transaction-accepted"));
     expect(result).toMatchObject({ from: undefined, to: "accepted" });
-    expect(labelsOf(result)).toMatchObject({ state: "accepted", plannedSteps: "move,report" });
+    expect(movesOf(result).at(-1)?.to).toBe("accepted");
+    expect(infoOf(result)).toMatchObject({ plannedSteps: ["move", "report"] });
     expect(result!.body.lifecycle?.legs?.[0].items).toEqual([{ name: "tx1" }]);
     expect(stepsOf(result)).toEqual(["move"]);
   });
@@ -426,7 +467,8 @@ describe("evaluate", () => {
       },
     });
     const result = await named.evaluate(ctx, record(), event("transaction-accepted"));
-    expect(labelsOf(result)).toMatchObject({ state: "a", plannedSteps: "x" });
+    expect(movesOf(result).at(-1)?.to).toBe("a");
+    expect(infoOf(result)).toMatchObject({ plannedSteps: ["x"] });
   });
 
   it("asks a when with the legs the initial transition wrote", async () => {
@@ -459,7 +501,8 @@ describe("evaluate", () => {
       },
     });
     const result = await funding.evaluate(ctx, record(), event("transaction-accepted"));
-    expect(labelsOf(result)).toMatchObject({ state: "accepted", plannedSteps: "mint" });
+    expect(movesOf(result).at(-1)?.to).toBe("accepted");
+    expect(infoOf(result)).toMatchObject({ plannedSteps: ["mint"] });
   });
 
   it("refuses an initial transition that does not go to one of its states", async () => {
@@ -500,12 +543,10 @@ describe("evaluate", () => {
   it("runs then after the last chosen step, appending the state it leaves to the states left before it", async () => {
     const tx = planned("received", "check", [step("check", "received", "completed")], "start");
     const result = await machine.evaluate(ctx, tx, outcome("check"));
-    expect(labelsOf(result)).toEqual({
-      amount: "10",
-      state: "accepted",
-      previousStates: "start,received",
-      expectedStates: "completed",
-      plannedSteps: "fund,move,report",
+    expect(labelsOf(result)).toEqual({ amount: "10" });
+    expect(infoOf(result)).toMatchObject({
+      expectedStates: ["completed"],
+      plannedSteps: ["fund", "move", "report"],
     });
     expect(result!.body.lifecycle?.steps?.[0].items).toEqual([
       { name: "fund", transactionUrn: TX, labels: { state: "accepted" } },
@@ -543,7 +584,7 @@ describe("evaluate", () => {
         previousStates: ["received"],
       },
     ]);
-    expect(labelsOf(result)).toMatchObject({ plannedSteps: "move" });
+    expect(infoOf(result)).toMatchObject({ plannedSteps: ["move"] });
     expect(stepsOf(result)).toEqual(["move"]);
   });
 
@@ -567,14 +608,23 @@ describe("evaluate", () => {
       outcome("check"),
     );
     expect(passed).toMatchObject({ from: "received", to: "completed" });
+    expect(movesOf(passed).map(({ name, from, to, info }) => ({ name, from, to, info }))).toEqual([
+      {
+        name: "step-outcome.check.accepted",
+        from: "received",
+        to: "accepted",
+        info: { path: "then", plannedSteps: [], expectedStates: ["completed"] },
+      },
+      {
+        name: "step-outcome.check.completed",
+        from: "accepted",
+        to: "completed",
+        info: { path: "then", plannedSteps: [], expectedStates: [] },
+      },
+    ]);
     expect(passed!.body.lifecycle?.transactions?.[0].items).toHaveLength(1);
-    expect(labelsOf(passed)).toEqual({
-      amount: "10",
-      state: "completed",
-      previousStates: "received,accepted",
-      expectedStates: "",
-      plannedSteps: "",
-    });
+    expect(labelsOf(passed)).toEqual({ amount: "10" });
+    expect(infoOf(passed)).toMatchObject({ expectedStates: [], plannedSteps: [] });
     expect(outcomesOf(passed)).toMatchObject([{ status: "completed" }]);
   });
 
@@ -589,6 +639,16 @@ describe("evaluate", () => {
     await expect(looping.evaluate(ctx, record(), event("transaction-accepted"))).rejects.toThrow(
       "passed through more states than the machine has",
     );
+  });
+
+  it("refuses a state transition whose info the machine did not write", async () => {
+    const [entered] = movedThrough(["received"])!;
+    const tx = record({
+      state: "received",
+      stateTransitions: [{ ...entered, info: { path: "initial" } }],
+      steps: [step("check", "received", "completed")],
+    });
+    await expect(machine.evaluate(ctx, tx, outcome("check"))).rejects.toThrow();
   });
 
   it("advances only on the completed outcome of a step chosen in the current state", async () => {
@@ -644,7 +704,7 @@ describe("evaluate", () => {
     const tx = planned("accepted", "fund,move,report", [step("fund", "accepted", "completed")]);
     const result = await prepared.evaluate(ctx, tx, outcome("fund"));
     expect(seen).toEqual([
-      { transaction: tx, state: "accepted", updatedTransaction: { labels: tx.labels, legs: [] } },
+      { transaction: tx, state: "accepted", updatedTransaction: { labels: {}, legs: [] } },
     ]);
     expect(result!.body.lifecycle?.steps?.[0].items[0].labels).toEqual({
       order: "1",
@@ -711,12 +771,8 @@ describe("evaluate", () => {
       planned("accepted", "move,report", [step("report", "accepted", "completed")], "received"),
       outcome("report"),
     );
-    expect(labelsOf(done)).toEqual({
-      state: "completed",
-      previousStates: "received,accepted",
-      expectedStates: "",
-      plannedSteps: "",
-    });
+    expect(labelsOf(done)).toBeUndefined();
+    expect(infoOf(done)).toMatchObject({ expectedStates: [], plannedSteps: [] });
     expect(outcomesOf(done)).toEqual([
       { transactionUrn: TX, status: "completed", causationUrn: `${TX}:event=step-outcome.report` },
     ]);
@@ -844,7 +900,8 @@ describe("evaluate", () => {
       options: { expectedStates: ({ state }) => [`after-${state}`] },
     } as StateMachineDef);
     const result = await custom.evaluate(ctx, record(), event("transaction-accepted"));
-    expect(labelsOf(result)).toMatchObject({ state: "received", expectedStates: "after-received" });
+    expect(movesOf(result).at(-1)?.to).toBe("received");
+    expect(infoOf(result)).toMatchObject({ expectedStates: ["after-received"] });
   });
 
   it("handles every transaction's creation, its declared steps' outcomes, and the events its transitions match", () => {
@@ -1113,7 +1170,10 @@ describe("handleEvents", () => {
   const handle = (c: ReturnType<typeof client>, events: LifecycleEvent[]) =>
     handleEvents({ config: {}, subledger: c }, [machine], events);
   const written = (c: ReturnType<typeof client>) =>
-    c.bulkUpsert.mock.calls[0][0].lifecycle?.transactions?.[0].items;
+    c.bulkUpsert.mock.calls[0][0].lifecycle?.stateTransitions?.[0].items.map(({ to, info }) => ({
+      to,
+      info,
+    }));
 
   it("reads each event's transaction, and writes each event's body", async () => {
     const c = client(read(record()));
@@ -1126,10 +1186,7 @@ describe("handleEvents", () => {
       options: { includeChildren: true },
     });
     expect(written(c)).toEqual([
-      {
-        name: "tx1",
-        labels: { state: "start", previousStates: "", expectedStates: "done", plannedSteps: "" },
-      },
+      { to: "start", info: { path: "initial", plannedSteps: [], expectedStates: ["done"] } },
     ]);
   });
 
@@ -1162,10 +1219,7 @@ describe("handleEvents", () => {
     const c = client(read(record({ labels: { role: "b" } })));
     await handleEvents({ config: {}, subledger: c }, machines, [event("transaction-accepted")]);
     expect(written(c)).toEqual([
-      {
-        name: "tx1",
-        labels: { state: "b-start", previousStates: "", expectedStates: "", plannedSteps: "" },
-      },
+      { to: "b-start", info: { path: "initial", plannedSteps: [], expectedStates: [] } },
     ]);
   });
 
