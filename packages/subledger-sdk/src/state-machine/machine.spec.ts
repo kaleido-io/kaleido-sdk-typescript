@@ -386,20 +386,20 @@ describe("evaluate", () => {
       steps,
     });
 
-  it("ignores the transaction-accepted event of a transaction that has concluded", async () => {
+  it("ignores the transaction-created event of a transaction that has concluded", async () => {
     const concluded = record({ status: "completed" });
-    expect(await machine.evaluate(ctx, concluded, event("transaction-accepted"))).toBeUndefined();
+    expect(await machine.evaluate(ctx, concluded, event("transaction-created"))).toBeUndefined();
   });
 
   it("enters the initial state on a transaction's first evaluation, adding its first step", async () => {
-    const result = await machine.evaluate(ctx, record(), event("transaction-accepted"));
+    const result = await machine.evaluate(ctx, record(), event("transaction-created"));
     expect(result).toMatchObject({ from: undefined, to: "received" });
     expect(movesOf(result)).toEqual([
       {
-        name: "transaction-accepted.received",
+        name: "transaction-created.received",
         transactionUrn: TX,
         to: "received",
-        causationUrn: `${TX}:event=transaction-accepted`,
+        causationUrn: `${TX}:event=transaction-created`,
         info: {
           path: "initial",
           plannedSteps: ["check"],
@@ -435,7 +435,7 @@ describe("evaluate", () => {
         to: ["received", "accepted"],
       },
     });
-    const result = await started.evaluate(ctx, record(), event("transaction-accepted"));
+    const result = await started.evaluate(ctx, record(), event("transaction-created"));
     expect(result).toMatchObject({ from: undefined, to: "accepted" });
     expect(movesOf(result).at(-1)?.to).toBe("accepted");
     expect(infoOf(result)).toMatchObject({ plannedSteps: ["move", "report"] });
@@ -466,7 +466,7 @@ describe("evaluate", () => {
         done: { type: "final", outcome: "completed" },
       },
     });
-    const result = await named.evaluate(ctx, record(), event("transaction-accepted"));
+    const result = await named.evaluate(ctx, record(), event("transaction-created"));
     expect(movesOf(result).at(-1)?.to).toBe("a");
     expect(infoOf(result)).toMatchObject({ plannedSteps: ["x"] });
   });
@@ -500,7 +500,7 @@ describe("evaluate", () => {
         done: { type: "final", outcome: "completed" },
       },
     });
-    const result = await funding.evaluate(ctx, record(), event("transaction-accepted"));
+    const result = await funding.evaluate(ctx, record(), event("transaction-created"));
     expect(movesOf(result).at(-1)?.to).toBe("accepted");
     expect(infoOf(result)).toMatchObject({ plannedSteps: ["mint"] });
   });
@@ -510,14 +510,14 @@ describe("evaluate", () => {
       ...machine.def,
       initial: { run: () => stay() as never, to: ["received"] },
     });
-    await expect(stays.evaluate(ctx, record(), event("transaction-accepted"))).rejects.toThrow(
+    await expect(stays.evaluate(ctx, record(), event("transaction-created"))).rejects.toThrow(
       "The initial transition must go to one of received",
     );
     const strays = stateMachine({
       ...machine.def,
       initial: { run: () => go("accepted"), to: ["received"] },
     });
-    await expect(strays.evaluate(ctx, record(), event("transaction-accepted"))).rejects.toThrow(
+    await expect(strays.evaluate(ctx, record(), event("transaction-created"))).rejects.toThrow(
       "The initial transition must go to one of received",
     );
   });
@@ -526,9 +526,9 @@ describe("evaluate", () => {
     expect(await machine.evaluate(ctx, record(), outcome("check"))).toBeUndefined();
   });
 
-  it("ignores a transaction-accepted event once the transaction has a state", async () => {
+  it("ignores a transaction-created event once the transaction has a state", async () => {
     expect(
-      await machine.evaluate(ctx, inState("received"), event("transaction-accepted")),
+      await machine.evaluate(ctx, inState("received"), event("transaction-created")),
     ).toBeUndefined();
   });
 
@@ -636,7 +636,7 @@ describe("evaluate", () => {
         b: { steps: [{ name: "y", when: () => false }], then: go("a") },
       },
     });
-    await expect(looping.evaluate(ctx, record(), event("transaction-accepted"))).rejects.toThrow(
+    await expect(looping.evaluate(ctx, record(), event("transaction-created"))).rejects.toThrow(
       "passed through more states than the machine has",
     );
   });
@@ -760,7 +760,7 @@ describe("evaluate", () => {
       ...machine.def,
       options: { prepareStep: (step) => ({ ...step, name: "other" }) },
     });
-    await expect(renamed.evaluate(ctx, record(), event("transaction-accepted"))).rejects.toThrow(
+    await expect(renamed.evaluate(ctx, record(), event("transaction-created"))).rejects.toThrow(
       "prepareStep renamed step check to other",
     );
   });
@@ -899,13 +899,13 @@ describe("evaluate", () => {
       ...machine.def,
       options: { expectedStates: ({ state }) => [`after-${state}`] },
     } as StateMachineDef);
-    const result = await custom.evaluate(ctx, record(), event("transaction-accepted"));
+    const result = await custom.evaluate(ctx, record(), event("transaction-created"));
     expect(movesOf(result).at(-1)?.to).toBe("received");
     expect(infoOf(result)).toMatchObject({ expectedStates: ["after-received"] });
   });
 
   it("handles every transaction's creation, its declared steps' outcomes, and the events its transitions match", () => {
-    expect(machine.handles(event("transaction-accepted"))).toBe(true);
+    expect(machine.handles(event("transaction-created"))).toBe(true);
     expect(machine.handles(outcome("report"))).toBe(true);
     expect(machine.handles(signaled("hold"))).toBe(true);
     expect(machine.handles(signaled("other"))).toBe(false);
@@ -1177,7 +1177,7 @@ describe("handleEvents", () => {
 
   it("reads each event's transaction, and writes each event's body", async () => {
     const c = client(read(record()));
-    await handle(c, [event("transaction-accepted")]);
+    await handle(c, [event("transaction-created")]);
     expect(c.bulkQuery).toHaveBeenCalledTimes(1);
     expect(c.bulkQuery.mock.calls[0][0]).toMatchObject({
       lifecycle: {
@@ -1192,14 +1192,14 @@ describe("handleEvents", () => {
 
   it("reads the transaction again for each event", async () => {
     const c = client(read(record()));
-    await handle(c, [event("transaction-accepted"), event("transaction-accepted")]);
+    await handle(c, [event("transaction-created"), event("transaction-created")]);
     expect(c.bulkQuery).toHaveBeenCalledTimes(2);
   });
 
   it("propagates a failed write", async () => {
     const c = client(read(record()));
     c.bulkUpsert.mockRejectedValueOnce(new Error("503 unavailable"));
-    await expect(handle(c, [event("transaction-accepted")])).rejects.toThrow("503");
+    await expect(handle(c, [event("transaction-created")])).rejects.toThrow("503");
   });
 
   it("skips an event no machine handles, without a read", async () => {
@@ -1217,7 +1217,7 @@ describe("handleEvents", () => {
       });
     const machines = [byRole("a", "a-start"), byRole("b", "b-start")];
     const c = client(read(record({ labels: { role: "b" } })));
-    await handleEvents({ config: {}, subledger: c }, machines, [event("transaction-accepted")]);
+    await handleEvents({ config: {}, subledger: c }, machines, [event("transaction-created")]);
     expect(written(c)).toEqual([
       { to: "b-start", info: { path: "initial", plannedSteps: [], expectedStates: [] } },
     ]);
@@ -1226,19 +1226,19 @@ describe("handleEvents", () => {
   it("skips an event whose transaction no machine's filter accepts", async () => {
     const only = stateMachine({ ...machine.def, options: { transactionFilter: () => false } });
     const c = client(read(record()));
-    await handleEvents({ config: {}, subledger: c }, [only], [event("transaction-accepted")]);
+    await handleEvents({ config: {}, subledger: c }, [only], [event("transaction-created")]);
     expect(c.bulkUpsert).not.toHaveBeenCalled();
   });
 
   it("skips an event whose transaction it cannot read", async () => {
     const c = client(read());
-    await handle(c, [event("transaction-accepted")]);
+    await handle(c, [event("transaction-created")]);
     expect(c.bulkUpsert).not.toHaveBeenCalled();
   });
 
   it("reads one event's transaction with readTransaction", async () => {
     const c = client(read(record()));
-    expect(await readTransaction(c, event("transaction-accepted"))).toMatchObject({
+    expect(await readTransaction(c, event("transaction-created"))).toMatchObject({
       transaction: { urn: TX },
     });
     expect(c.bulkQuery.mock.calls[0][0].lifecycle?.signals).toBeUndefined();

@@ -268,7 +268,7 @@ A state has a `type`:
 
 A simple state either works or waits. A state with `steps` runs them, then moves on through its `then`. A state without steps has no `then`, and waits for an event in `on`.
 
-The initial transition is `{ run, to }`, where `run` reads the transaction and its `transaction-accepted` event, adds any rows to write, and returns `go` to one of `to`. A result can stand in for it: `initial: go("received")` enters `received` with nothing added.
+The initial transition is `{ run, to }`, where `run` reads the transaction and its `transaction-created` event, adds any rows to write, and returns `go` to one of `to`. A result can stand in for it: `initial: go("received")` enters `received` with nothing added.
 
 `on` holds transitions by type of event, each keyed by name:
 
@@ -338,7 +338,7 @@ Between those points, consecutive steps can share one working state.
 
 ### Entering a state
 
-An active transaction's first evaluation, on its `transaction-accepted` event, takes the initial transition and enters the state it goes to. Until then the transaction ignores every other event. A transaction that concluded without a state, such as one written before the machine, is ignored, so a stream replayed from its start does not restart it.
+An active transaction's first evaluation, on its `transaction-created` event, takes the initial transition and enters the state it goes to. Until then the transaction ignores every other event. A transaction that concluded without a state, such as one written before the machine, is ignored, so a stream replayed from its start does not restart it.
 
 Each move writes a state transition, which sets the transaction's `state`. A move through several states writes one transition for each. A transition is named after the event and the state entered, so a redelivered event writes it once, and its `causationUrn` is the event. Its `info` is a `StateTransitionInfo`: the `path` of the transition that made the move (`initial`, `then`, or a path such as `stepOutcome.report`), the `plannedSteps` chosen on entry, and the `expectedStates`. `StateTransitionInfo` is a zod schema, so `StateTransitionInfo.parse(transition.info)` reads one.
 

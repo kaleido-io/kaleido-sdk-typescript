@@ -246,7 +246,7 @@ export interface StayingTransition<Config = unknown> {
   run: TransitionFn<Config, Stay | Pass>;
 }
 
-/** The transition a transaction takes on its first evaluation, on its `transaction-accepted` event. */
+/** The transition a transaction takes on its first evaluation, on its `transaction-created` event. */
 export interface InitialTransition<Config = unknown> {
   /** The states the transaction may enter first. */
   to: string[];
@@ -544,7 +544,7 @@ export function stateMachine<Config = unknown>(def: StateMachineDef<Config>): St
  * The state machine for one transaction type, driven by its lifecycle
  * events. A transaction's state is stored in its `state` label.
  *
- * A transaction's first evaluation, on its `transaction-accepted` event,
+ * A transaction's first evaluation, on its `transaction-created` event,
  * takes the initial transition into its first state. For each later event,
  * the transitions of the current state are tried in order, then the
  * machine's own. The first that does not "pass" handles the event: it adds
@@ -650,7 +650,7 @@ export class StateMachine<Config = unknown> {
    * condition a transition names.
    */
   handles(event: LifecycleEvent): boolean {
-    if (event.eventType === "transaction-accepted") {
+    if (event.eventType === "transaction-created") {
       return true;
     }
     if (event.eventType === "step-outcome") {
@@ -670,7 +670,7 @@ export class StateMachine<Config = unknown> {
    * then the next of the state's steps when the event completes one, and on
    * a move, the entry into the state the transaction ends in, as one body. An
    * active transaction with no state takes the initial transition on its
-   * `transaction-accepted` event, and ignores every other event.
+   * `transaction-created` event, and ignores every other event.
    */
   async evaluate(
     ctx: EvaluationContext<Config>,
@@ -680,7 +680,7 @@ export class StateMachine<Config = unknown> {
   ): Promise<EvaluationResult | undefined> {
     const recorded = transaction.state ?? undefined;
     if (recorded === undefined) {
-      return event.eventType === "transaction-accepted" && transaction.status === "active"
+      return event.eventType === "transaction-created" && transaction.status === "active"
         ? this.start(ctx, transaction, event)
         : undefined;
     }
