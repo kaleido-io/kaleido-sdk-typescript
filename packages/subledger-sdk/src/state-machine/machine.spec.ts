@@ -29,20 +29,19 @@ import {
   findExpectedStates,
   go,
   handleEvents,
-  ifCompleted,
-  ifFailed,
   pass,
   reachableStates,
   stateMachine,
   stay,
   type LifecycleEvent,
   type Next,
+  type SimpleStateDef,
   type StateMachineDef,
   type TransitionEntry,
   type WhenInput,
 } from "./index.js";
 import { BulkUpsertBuilder } from "../bulk-upsert-builder.js";
-import { matchesKey, readTransaction } from "./machine.js";
+import { readTransaction } from "./machine.js";
 
 const TYPE = "urn:kld:transactiontype=td-transfer";
 const TX = `${TYPE}:transaction=tx1`;
@@ -78,6 +77,10 @@ const step = (name: string, state: string, status: Step["status"] = "pending"): 
   labels: { state },
 });
 const outcome = (name: string) => event(`step-outcome.${name}`, `${TX}:step=${name}`);
+const signaled = (condition: string, id = "1") =>
+  event(`condition-signaled.${condition}.${id}`, `${TX}:condition=${condition}`);
+const statusOf = ({ transaction, event }: { transaction: Transaction; event: LifecycleEvent }) =>
+  transaction.steps?.find((s) => s.urn === event.subjectUrn)?.status;
 
 type Body = { body: BulkUpsertInput } | undefined;
 const labelsOf = (result: Body) => result?.body.lifecycle?.transactions?.[0].items[0].labels;
@@ -86,48 +89,8 @@ const stepsOf = (result: Body) =>
 const outcomesOf = (result: Body) =>
   (result?.body.lifecycle?.transactionOutcomes ?? []).flatMap((s) => s.items);
 
-describe("event keys", () => {
-  it("match part by part, * standing for any whole part", () => {
-    expect(matchesKey("step-outcome.mint", "step-outcome.mint")).toBe(true);
-    expect(matchesKey("step-outcome.mint", "step-outcome.mint.1")).toBe(false);
-    expect(matchesKey("condition-signaled.mint.*", "condition-signaled.mint.1")).toBe(true);
-    expect(matchesKey("condition-signaled.mint.*", "condition-signaled.minted.1")).toBe(false);
-    expect(matchesKey("condition-signaled.*.*", "condition-signaled.minted.1")).toBe(true);
-    expect(matchesKey("step-outcome.*", "step-outcome.lock")).toBe(true);
-    expect(matchesKey("step-outcome.*", "step-outcome.lock.2")).toBe(true);
-    expect(matchesKey("step-outcome.*", "step-outcomes")).toBe(false);
-    expect(matchesKey("step-outcome.mint", "step-outcomeXmint")).toBe(false);
-  });
-
-  it("read a member's name with its dots", () => {
-    expect(matchesKey("step-outcome.kyc.check", "step-outcome.kyc.check")).toBe(true);
-    expect(matchesKey("step-outcome.kyc", "step-outcome.kyc.check")).toBe(false);
-    expect(matchesKey("condition-signaled.kyc.check.*", "condition-signaled.kyc.check.42")).toBe(
-      true,
-    );
-    expect(matchesKey("condition-signaled.kyc.*", "condition-signaled.kyc.check.42")).toBe(false);
-    expect(matchesKey("condition-signaled.*.42", "condition-signaled.kyc.check.42")).toBe(true);
-  });
-
-  it("refuse a key that can match no event", () => {
-    const machine = (key: string) =>
-      stateMachine({
-        initial: go("a"),
-        states: { a: { on: { [key]: go("a") } as never } },
-      });
-    for (const key of [
-      "step-outcomes.*",
-      "condition-signaled.mint",
-      "step-outcome",
-      "step-outcome.",
-      "step-outcome.lock-*",
-      "step-outcome.kyc.*",
-    ]) {
-      expect(() => machine(key)).toThrow(`Transition a on ${key}: invalid event key`);
-    }
-  });
-
-  it("order the state's matches, then the machine's own, except in a final state", async () => {
+describe("matching", () => {
+  it("orders the state's matches, then the machine's own, except in a final state", async () => {
     const tried: string[] = [];
     const entry = (key: string): TransitionEntry => ({
       run: () => {
@@ -139,130 +102,154 @@ describe("event keys", () => {
     const machine = stateMachine({
       initial: go("a"),
       states: {
-        a: { on: { "step-outcome.*": entry("a *"), "step-outcome.x": entry("a x") } },
-        b: {},
+        a: {
+          steps: ["x"],
+          then: go("done"),
+          on: {
+            stepFailed: { "*": entry("a failed *"), x: entry("a failed x") },
+            stepOutcome: { x: entry("a outcome x") },
+          },
+        },
+        b: { on: { conditionSignaled: { poke: entry("b poke") } } },
+        c: { on: { stepOutcome: { "*": entry("c outcome *"), x: entry("c outcome x") } } },
         done: { type: "final", outcome: "completed" },
         failed: { type: "final", outcome: "failed" },
       },
-      on: { "step-outcome.*": entry("any *"), "transaction-outcome": entry("any end") },
+      on: {
+        conditionSignaled: { poke: entry("any poke") },
+        stepFailed: { "*": entry("any failed *"), x: entry("any failed x") },
+      },
     });
-    const keys = async (state: string, name: string) => {
+    const keys = async (tx: Transaction, e: LifecycleEvent) => {
       tried.length = 0;
-      await machine.evaluate(ctx, inState(state), event(name));
+      await machine.evaluate(ctx, tx, e);
       return [...tried];
     };
-    expect(await keys("a", "step-outcome.x")).toEqual(["a *", "a x", "any *"]);
-    expect(await keys("b", "transaction-outcome")).toEqual(["any end"]);
-    expect(await keys("failed", "transaction-outcome")).toEqual([]);
+    const x = (state: string, status: Step["status"]) =>
+      keys(inState(state, { steps: [step("x", "a", status)] }), outcome("x"));
+    expect(await x("a", "failed")).toEqual([
+      "a failed x",
+      "a outcome x",
+      "a failed *",
+      "any failed x",
+      "any failed *",
+    ]);
+    expect(await x("a", "completed")).toEqual(["a outcome x"]);
+    expect(await x("c", "failed")).toEqual(["c outcome x", "c outcome *"]);
+    expect(await keys(inState("b"), signaled("poke"))).toEqual(["b poke", "any poke"]);
+    expect(await keys(inState("failed"), signaled("poke"))).toEqual([]);
   });
 
-  it("pass the event to the next match on pass(), discarding what the transition added", async () => {
+  it("passes the event to the next match on pass(), discarding what the transition added", async () => {
     const machine = stateMachine({
       initial: go("a"),
       states: {
         a: {
+          steps: ["x"],
+          then: go("done"),
           on: {
-            "step-outcome.x": {
-              run: ({ builder }) => {
-                builder.lifecycle.add({
-                  legs: [{ transactionTypeUrn: TYPE, items: [{ name: "discarded" } as never] }],
-                });
-                return pass();
+            stepFailed: {
+              x: {
+                run: ({ builder }) => {
+                  builder.lifecycle.add({
+                    legs: [{ transactionTypeUrn: TYPE, items: [{ name: "discarded" } as never] }],
+                  });
+                  return pass();
+                },
+                to: [],
               },
-              to: [],
             },
           },
         },
+        done: { type: "final", outcome: "completed" },
         failed: { type: "final", outcome: "failed" },
       },
-      on: { "step-outcome.*": { run: () => go("failed"), to: ["failed"] } },
+      on: { stepFailed: { "*": go("failed") } },
     });
-    const result = await machine.evaluate(ctx, inState("a"), event("step-outcome.x"));
+    const result = await machine.evaluate(
+      ctx,
+      inState("a", { steps: [step("x", "a", "failed")] }),
+      outcome("x"),
+    );
     expect(result).toMatchObject({ to: "failed" });
     expect(result!.body.lifecycle?.legs).toBeUndefined();
   });
-});
 
-describe("ifCompleted and ifFailed", () => {
-  const machine = stateMachine({
-    initial: go("a"),
-    states: {
-      a: {
-        on: {
-          "step-outcome.x": ifCompleted({ run: () => go("done"), to: ["done"] }),
-          "step-outcome.y": ifFailed(go("retrying")),
-        },
+  it("matches a condition by its whole name, dots included", async () => {
+    const machine = stateMachine({
+      initial: go("a"),
+      states: {
+        a: { on: { conditionSignaled: { "kyc.check": go("done"), mint: go("done") } } },
+        done: { type: "final", outcome: "completed" },
       },
-      done: { type: "final", outcome: "completed" },
-      retrying: { type: "final", outcome: "failed" },
-      failed: { type: "final", outcome: "failed" },
-    },
-    on: { "step-outcome.*": go("failed") },
-  });
-  const result = (name: string, status: Step["status"]) =>
-    machine.evaluate(ctx, inState("a", { steps: [step(name, "a", status)] }), outcome(name));
-
-  it("run an ifCompleted transition for a completed step", async () => {
-    expect(await result("x", "completed")).toMatchObject({ to: "done" });
-  });
-
-  it("pass a failed step's outcome on from an ifCompleted transition", async () => {
-    expect(await result("x", "failed")).toMatchObject({ to: "failed" });
-  });
-
-  it("run an ifFailed transition for a failed step", async () => {
-    expect(await result("y", "failed")).toMatchObject({ to: "retrying" });
-  });
-
-  it("pass a completed step's outcome on from an ifFailed transition", async () => {
-    expect(await result("y", "completed")).toMatchObject({ to: "failed" });
+    });
+    expect(await machine.evaluate(ctx, inState("a"), signaled("kyc.check", "42"))).toMatchObject({
+      to: "done",
+    });
+    expect(await machine.evaluate(ctx, inState("a"), signaled("minted"))).toBeUndefined();
+    expect(await machine.evaluate(ctx, inState("a"), signaled("kyc"))).toBeUndefined();
   });
 });
 
-describe("onStepFailed", () => {
+describe("step outcomes", () => {
   const machine = stateMachine({
     initial: go("a"),
     states: {
       a: {
         steps: ["x", "y"],
         then: go("b"),
-        on: { "step-outcome.y": ifFailed(go("retrying")) },
+        on: {
+          conditionSignaled: { cancel: go("cancelling") },
+          stepFailed: { y: go("retrying") },
+        },
       },
-      b: { steps: ["z"], then: go("done") },
-      waiting: { on: { "transaction-outcome": go("done") } },
+      b: { steps: ["z"], then: go("done"), on: { stepOutcome: { x: go("retrying") } } },
+      cancelling: {
+        on: {
+          stepOutcome: {
+            "*": {
+              run: (_ctx, input) =>
+                statusOf(input) === "completed" ? go("cancelled") : go("failed"),
+              to: ["cancelled", "failed"],
+            },
+          },
+        },
+      },
+      waiting: { on: { conditionSignaled: { poke: go("done") } } },
       done: { type: "final", outcome: "completed" },
       retrying: { type: "final", outcome: "failed" },
+      cancelled: { type: "final", outcome: "failed" },
       failed: { type: "final", outcome: "failed" },
     },
-    onStepFailed: {
-      run: (_ctx, { event }) => go("failed", { error: `${event.name} failed` }),
-      to: ["failed"],
+    on: {
+      stepFailed: {
+        "*": {
+          run: (_ctx, { event }) => go("failed", { error: `${event.name} failed` }),
+          to: ["failed"],
+        },
+      },
     },
   });
-  const failed = (name: string, addedIn: string, state: string) =>
-    machine.evaluate(
-      ctx,
-      inState(state, { steps: [step(name, addedIn, "failed")] }),
-      outcome(name),
-    );
+  const settled = (name: string, addedIn: string, state: string, status: Step["status"]) =>
+    machine.evaluate(ctx, inState(state, { steps: [step(name, addedIn, status)] }), outcome(name));
 
-  it("runs when a step of the current state fails", async () => {
-    const result = await failed("x", "a", "a");
+  it("runs the machine's stepFailed when a step of the current state fails", async () => {
+    const result = await settled("x", "a", "a", "failed");
     expect(result).toMatchObject({ to: "failed" });
     expect(outcomesOf(result)).toMatchObject([
       { status: "failed", error: "step-outcome.x failed" },
     ]);
   });
 
-  it("runs after the transitions in on that match the outcome, if none handles it", async () => {
-    expect(await failed("y", "a", "a")).toMatchObject({ to: "retrying" });
+  it("runs the state's stepFailed for the step before the machine's", async () => {
+    expect(await settled("y", "a", "a", "failed")).toMatchObject({ to: "retrying" });
   });
 
-  it("does not run for a step of a state the transaction has left", async () => {
-    expect(await failed("x", "a", "b")).toBeUndefined();
+  it("runs no stepFailed for a step of a state the transaction has left", async () => {
+    expect(await settled("y", "a", "b", "failed")).toBeUndefined();
   });
 
-  it("does not run for a completed step", async () => {
+  it("runs no stepFailed for a completed step", async () => {
     const result = await machine.evaluate(
       ctx,
       inState("a", {
@@ -274,14 +261,24 @@ describe("onStepFailed", () => {
     expect(stepsOf(result)).toEqual(["y"]);
   });
 
-  it("stays when it passes", async () => {
+  it("runs a state's stepOutcome for a step on either outcome, whichever state added it", async () => {
+    expect(await settled("x", "a", "b", "completed")).toMatchObject({ to: "retrying" });
+    expect(await settled("x", "a", "b", "failed")).toMatchObject({ to: "retrying" });
+  });
+
+  it("runs a stepOutcome for any step on the outcome of a step added in an earlier state", async () => {
+    expect(await settled("x", "a", "cancelling", "completed")).toMatchObject({ to: "cancelled" });
+    expect(await settled("x", "a", "cancelling", "failed")).toMatchObject({ to: "failed" });
+  });
+
+  it("stays when the machine's stepFailed passes", async () => {
     const passing = stateMachine({
       initial: go("a"),
       states: {
         a: { steps: ["x"], then: go("done") },
         done: { type: "final", outcome: "completed" },
       },
-      onStepFailed: { run: () => pass() },
+      on: { stepFailed: { "*": { run: () => pass() } } },
     });
     const result = await passing.evaluate(
       ctx,
@@ -291,24 +288,28 @@ describe("onStepFailed", () => {
     expect(result).toBeUndefined();
   });
 
-  it("leads out of each state with steps only", () => {
+  it("leads out of each state with steps only, through the machine's stepFailed", () => {
     expect(reachableStates(machine.def, "b").has("failed")).toBe(true);
     expect(reachableStates(machine.def, "waiting").has("failed")).toBe(false);
   });
 
-  it("draws one step failed node", () => {
+  it("draws the machine's stepFailed from one step failed node", () => {
     expect(machine.mermaid().split("\n")).toEqual(
       expect.arrayContaining([
         '    state "step failed" as stepFailed',
-        "    stepFailed --> failed: onStepFailed",
+        "    stepFailed --> failed: stepFailed.*",
       ]),
     );
   });
 
-  it("refuses an onStepFailed to a state the machine does not define", () => {
+  it("refuses a machine stepFailed to a state the machine does not define", () => {
     expect(() =>
-      stateMachine({ initial: go("a"), states: { a: {} }, onStepFailed: go("nowhere") }),
-    ).toThrow("Transition any state on onStepFailed: goes to unknown state nowhere");
+      stateMachine({
+        initial: go("a"),
+        states: { a: {} },
+        on: { stepFailed: { "*": go("nowhere") } },
+      }),
+    ).toThrow("The machine's stepFailed.*: goes to unknown state nowhere");
   });
 });
 
@@ -332,7 +333,7 @@ describe("evaluate", () => {
           },
           to: ["accepted"],
         },
-        on: { "condition-signaled.hold.*": stay() },
+        on: { conditionSignaled: { hold: stay() } },
       },
       accepted: {
         steps: [
@@ -349,10 +350,7 @@ describe("evaluate", () => {
       failed: { type: "final", outcome: "failed" },
     },
     on: {
-      "step-outcome.*": ifFailed({
-        run: () => go("failed", { error: "E|boom" }),
-        to: ["failed"],
-      }),
+      stepFailed: { "*": { run: () => go("failed", { error: "E|boom" }), to: ["failed"] } },
     },
   });
   const planned = (state: string, plannedSteps: string, steps: Step[], previousStates = "") =>
@@ -406,13 +404,13 @@ describe("evaluate", () => {
     const twice = stateMachine({
       initial: go("a"),
       states: {
-        a: { on: { "transaction-outcome": go("b") } },
+        a: { on: { conditionSignaled: { poke: go("b") } } },
         b: { steps: ["x"], then: go("done") },
         done: { type: "final", outcome: "completed" },
       },
     });
     const tx = { ...inState("a"), steps: [step("x", "z", "completed")] };
-    await expect(twice.evaluate(ctx, tx, event("transaction-outcome"))).rejects.toThrow(
+    await expect(twice.evaluate(ctx, tx, signaled("poke"))).rejects.toThrow(
       "Step x was added in state z; it cannot be added again in b",
     );
   });
@@ -617,7 +615,7 @@ describe("evaluate", () => {
           a: {
             steps: ["x", "y"],
             then: go("done"),
-            on: { "step-outcome.x": { to: ["other"], run } },
+            on: { stepOutcome: { x: { to: ["other"], run } } },
           },
           done: { type: "final", outcome: "completed" },
           other: { type: "final", outcome: "failed" },
@@ -741,13 +739,13 @@ describe("evaluate", () => {
       states: {
         a: {
           on: {
-            "transaction-outcome": go("done", { causationUrn: "urn:x", info: { n: 1 } }),
+            conditionSignaled: { poke: go("done", { causationUrn: "urn:x", info: { n: 1 } }) },
           },
         },
         done: { type: "final", outcome: "completed" },
       },
     });
-    const result = await caused.evaluate(ctx, inState("a"), event("transaction-outcome"));
+    const result = await caused.evaluate(ctx, inState("a"), signaled("poke"));
     expect(outcomesOf(result)).toEqual([
       { transactionUrn: TX, status: "completed", causationUrn: "urn:x", info: { n: 1 } },
     ]);
@@ -759,19 +757,21 @@ describe("evaluate", () => {
       states: {
         a: {
           on: {
-            "transaction-outcome": {
-              run: ({ builder }, { transaction }) => {
-                builder.lifecycle.add({
-                  transactions: [
-                    {
-                      transactionTypeUrn: TYPE,
-                      items: [{ name: transaction.name, labels: { why: "E|why" } }],
-                    },
-                  ],
-                });
-                return go("b");
+            conditionSignaled: {
+              poke: {
+                run: ({ builder }, { transaction }) => {
+                  builder.lifecycle.add({
+                    transactions: [
+                      {
+                        transactionTypeUrn: TYPE,
+                        items: [{ name: transaction.name, labels: { why: "E|why" } }],
+                      },
+                    ],
+                  });
+                  return go("b");
+                },
+                to: ["b"],
               },
-              to: ["b"],
             },
           },
         },
@@ -786,12 +786,12 @@ describe("evaluate", () => {
         failed: { type: "final", outcome: "failed" },
       },
     });
-    const result = await passing.evaluate(ctx, inState("a"), event("transaction-outcome"));
+    const result = await passing.evaluate(ctx, inState("a"), signaled("poke"));
     expect(outcomesOf(result)).toEqual([
       {
         transactionUrn: TX,
         status: "failed",
-        causationUrn: `${TX}:event=transaction-outcome`,
+        causationUrn: `${TX}:event=condition-signaled.poke.1`,
         error: "E|why",
       },
     ]);
@@ -801,12 +801,12 @@ describe("evaluate", () => {
     const early = stateMachine({
       initial: go("a"),
       states: {
-        a: { on: { "transaction-outcome": go("b", { error: "E|early" }) } },
-        b: { on: { "transaction-outcome": go("done") } },
+        a: { on: { conditionSignaled: { poke: go("b", { error: "E|early" }) } } },
+        b: { on: { conditionSignaled: { poke: go("done") } } },
         done: { type: "final", outcome: "completed" },
       },
     });
-    await expect(early.evaluate(ctx, inState("a"), event("transaction-outcome"))).rejects.toThrow(
+    await expect(early.evaluate(ctx, inState("a"), signaled("poke"))).rejects.toThrow(
       "The move to b gives an outcome, and b is not a final state",
     );
   });
@@ -822,16 +822,14 @@ describe("evaluate", () => {
     });
     await expect(
       strays.evaluate(ctx, planned("a", "x", [step("x", "a", "completed")]), outcome("x")),
-    ).rejects.toThrow("Transition a on then: went to c, which is not in its to: b");
+    ).rejects.toThrow("State a then: went to c, which is not in its to: b");
   });
 
   it("writes nothing for an unmatched event, or a stay that added nothing", async () => {
     expect(
       await machine.evaluate(ctx, inState("received"), event("leg-added.main")),
     ).toBeUndefined();
-    expect(
-      await machine.evaluate(ctx, inState("received"), event("condition-signaled.hold.1")),
-    ).toBeUndefined();
+    expect(await machine.evaluate(ctx, inState("received"), signaled("hold"))).toBeUndefined();
   });
 
   it("does nothing for a transaction in a state the machine does not define", async () => {
@@ -850,7 +848,9 @@ describe("evaluate", () => {
   it("handles every transaction's creation, its declared steps' outcomes, and the events its transitions match", () => {
     expect(machine.handles(event("transaction-accepted"))).toBe(true);
     expect(machine.handles(outcome("report"))).toBe(true);
-    expect(machine.handles(event("condition-signaled.hold.1"))).toBe(true);
+    expect(machine.handles(signaled("hold"))).toBe(true);
+    expect(machine.handles(signaled("other"))).toBe(false);
+    expect(machine.handles(outcome("other"))).toBe(false);
     expect(machine.handles(event("step-added.report"))).toBe(false);
   });
 });
@@ -883,11 +883,13 @@ describe("definitions", () => {
       stateMachine({
         initial: go("a"),
         states: {
-          a: { on: { "transaction-outcome": { run: () => go("done"), to: ["done", "nowhere"] } } },
+          a: {
+            on: { conditionSignaled: { poke: { run: () => go("done"), to: ["done", "nowhere"] } } },
+          },
           done: { type: "final", outcome: "completed" },
         },
       }),
-    ).toThrow("Transition a on transaction-outcome: goes to unknown state nowhere");
+    ).toThrow("State a conditionSignaled.poke: goes to unknown state nowhere");
   });
 
   it("refuse an initial transition to an unknown state or to none", () => {
@@ -899,22 +901,41 @@ describe("definitions", () => {
     ).toThrow("The initial transition goes to no state");
   });
 
-  it("refuse a final state that declares steps or transitions", () => {
-    expect(() =>
+  it("refuse a step transition keyed by a step it can never match", () => {
+    const machine = (a: SimpleStateDef, on?: StateMachineDef["on"]) => () =>
       stateMachine({
         initial: go("a"),
-        states: { a: {}, z: { type: "final", outcome: "failed", on: {} } as never },
-      }),
-    ).toThrow("Final state z declares steps or transitions");
+        states: {
+          a,
+          b: { steps: ["y"], then: go("done") },
+          done: { type: "final", outcome: "completed" },
+        },
+        on,
+      });
+    const x = { steps: ["x"], then: go("done") };
+    expect(machine({ ...x, on: { stepFailed: { y: go("done") } } })).toThrow(
+      "State a stepFailed.y: not a step of a",
+    );
+    expect(machine({ ...x, on: { stepOutcome: { "*": go("done") } } })).not.toThrow();
+    expect(machine({ ...x, on: { stepOutcome: { q: go("done") } } })).toThrow(
+      "State a stepOutcome.q: not a step of the machine",
+    );
+    expect(machine(x, { stepFailed: { q: go("done") } })).toThrow(
+      "The machine's stepFailed.q: not a step of the machine",
+    );
+    expect(machine({ ...x, on: { stepOutcome: { y: go("done") } } })).not.toThrow();
+    expect(machine(x, { stepFailed: { y: go("done") } })).not.toThrow();
   });
 
-  it("refuse a transition on transaction-accepted, which the initial transition takes", () => {
-    expect(() =>
-      stateMachine({
-        initial: go("a"),
-        states: { a: { on: { "transaction-accepted": stay() } as never } },
-      }),
-    ).toThrow("Transition a on transaction-accepted: invalid event key");
+  it("refuse a condition name that is empty or holds *", () => {
+    const machine = (on: StateMachineDef["on"], stateOn?: StateMachineDef["on"]) => () =>
+      stateMachine({ initial: go("a"), states: { a: { on: stateOn } }, on });
+    expect(machine({}, { conditionSignaled: { "x.*": stay() } })).toThrow(
+      "State a conditionSignaled: invalid condition name x.*",
+    );
+    expect(machine({ conditionSignaled: { "": stay() } })).toThrow(
+      "The machine's conditionSignaled: invalid condition name ",
+    );
   });
 
   it("refuse steps without a then, a then without steps, and a step declared twice", () => {
@@ -940,19 +961,19 @@ describe("definitions", () => {
   it("refuse a then to a state the machine does not define", () => {
     expect(() =>
       stateMachine({ initial: go("a"), states: { a: { steps: ["x"], then: go("nowhere") } } }),
-    ).toThrow("Transition a on then: goes to unknown state nowhere");
+    ).toThrow("State a then: goes to unknown state nowhere");
   });
 
   it("refuse a go to a state the entry does not declare", async () => {
     const machine = stateMachine({
       initial: go("a"),
       states: {
-        a: { on: { "transaction-outcome": { run: () => go("c"), to: ["b"] } } },
+        a: { on: { conditionSignaled: { poke: { run: () => go("c"), to: ["b"] } } } },
         b: { type: "final", outcome: "completed" },
         c: { type: "final", outcome: "completed" },
       },
     });
-    await expect(machine.evaluate(ctx, inState("a"), event("transaction-outcome"))).rejects.toThrow(
+    await expect(machine.evaluate(ctx, inState("a"), signaled("poke"))).rejects.toThrow(
       "went to c, which is not in its to: b",
     );
   });
@@ -961,27 +982,31 @@ describe("definitions", () => {
     const machine = stateMachine({
       initial: go("start"),
       states: {
-        start: { on: { "transaction-outcome": { run: () => go("settling"), to: ["settling"] } } },
+        start: { on: { conditionSignaled: { poke: go("settling") } } },
         settling: {
           steps: ["settle"],
           then: go("done"),
           on: {
-            "condition-signaled.settle.*": { run: () => stay() },
-            "condition-signaled.cancelled.*": { run: () => go("done"), to: ["done"] },
+            conditionSignaled: {
+              settle: { run: () => stay() },
+              cancelled: { run: () => go("done"), to: ["done"] },
+            },
+            stepFailed: { settle: go("failed") },
           },
         },
         done: { type: "final", outcome: "completed" },
         failed: { type: "final", outcome: "failed" },
       },
-      on: { "step-outcome.*": { run: () => pass(), to: ["failed"] } },
+      on: { conditionSignaled: { abort: { run: () => pass(), to: ["failed"] } } },
     });
     expect(machine.mermaid().split("\n")).toEqual([
       "stateDiagram-v2",
       '    state "any state" as anyState',
       "    [*] --> start",
-      "    start --> settling: transaction-outcome",
-      "    settling --> done: then<br/>condition-signaled.cancelled.*",
-      "    anyState --> failed: step-outcome.*",
+      "    start --> settling: conditionSignaled.poke",
+      "    settling --> done: then<br/>conditionSignaled.cancelled",
+      "    settling --> failed: stepFailed.settle",
+      "    anyState --> failed: conditionSignaled.abort",
       "    done --> [*]",
       "    failed --> [*]",
       "    settling: settle",
@@ -993,26 +1018,20 @@ describe("expected states", () => {
   const def: StateMachineDef = {
     initial: go("proposed"),
     states: {
-      proposed: { on: { "condition-signaled.agreed.*": go("agreed") } },
+      proposed: { on: { conditionSignaled: { agreed: go("agreed") } } },
       agreed: {
-        on: {
-          "condition-signaled.settled.*": go("settled"),
-          "condition-signaled.cancel.*": go("recalled"),
-        },
+        on: { conditionSignaled: { settled: go("settled"), cancel: go("recalled") } },
       },
       recalled: {
-        on: {
-          "condition-signaled.settled.*": go("settled"),
-          "condition-signaled.cancelled.*": go("refused"),
-        },
+        on: { conditionSignaled: { settled: go("settled"), cancelled: go("refused") } },
       },
-      settled: { on: { "transaction-outcome": go("completed") } },
-      refused: { on: { "transaction-outcome": go("rejected") } },
+      settled: { on: { conditionSignaled: { poke: go("completed") } } },
+      refused: { on: { conditionSignaled: { poke: go("rejected") } } },
       completed: { type: "final", outcome: "completed" },
       rejected: { type: "final", outcome: "failed" },
       unresolved: { type: "final", outcome: "failed" },
     },
-    on: { "step-outcome.*": go("unresolved") },
+    on: { conditionSignaled: { timeout: go("unresolved") } },
   };
 
   it("list the reachable states that can complete, from a state that can", () => {
@@ -1077,7 +1096,7 @@ describe("handleEvents", () => {
   const machine = stateMachine({
     initial: go("start"),
     states: {
-      start: { on: { "transaction-outcome": go("done") } },
+      start: { on: { conditionSignaled: { poke: go("done") } } },
       done: { type: "final", outcome: "completed" },
     },
   });
@@ -1133,7 +1152,7 @@ describe("handleEvents", () => {
     const byRole = (role: string, initialState: string) =>
       stateMachine({
         initial: go(initialState),
-        transactionFilter: (tx) => tx.labels?.role === role,
+        options: { transactionFilter: (tx) => tx.labels?.role === role },
         states: { [initialState]: {} },
       });
     const machines = [byRole("a", "a-start"), byRole("b", "b-start")];
@@ -1148,7 +1167,7 @@ describe("handleEvents", () => {
   });
 
   it("skips an event whose transaction no machine's filter accepts", async () => {
-    const only = stateMachine({ ...machine.def, transactionFilter: () => false });
+    const only = stateMachine({ ...machine.def, options: { transactionFilter: () => false } });
     const c = client(read(record()));
     await handleEvents({ config: {}, subledger: c }, [only], [event("transaction-accepted")]);
     expect(c.bulkUpsert).not.toHaveBeenCalled();
@@ -1183,7 +1202,7 @@ describe("handleEvents", () => {
       states: {
         start: {
           on: {
-            "condition-signaled.c.*": { run: (_ctx, input) => (seen.push(input.signal), stay()) },
+            conditionSignaled: { c: { run: (_ctx, input) => (seen.push(input.signal), stay()) } },
           },
         },
       },

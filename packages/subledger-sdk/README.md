@@ -190,7 +190,9 @@ const transfer = stateMachine({
     completed: { type: "final", outcome: "completed" },
     failed: { type: "final", outcome: "failed" },
   },
-  onStepFailed: go("failed"),
+  on: {
+    stepFailed: { "*": go("failed") },
+  },
 });
 ```
 
@@ -216,27 +218,50 @@ A state machine is defined via `stateMachine(def: StateMachineDef)`. The state m
 
 A definition is comprised of:
 
-| Field               | Description                                                                                     |
-| ------------------- | ----------------------------------------------------------------------------------------------- |
-| `initial`           | The initial transition a transaction takes on its first evaluation, or the move it makes        |
-| `states`            | Every state, simple and final, in display order                                                 |
-| `on`                | Global transitions that apply in every non-final state, evaluated after the state's own         |
-| `onStepFailed`      | The transition taken when a step of the current state fails, when not handled by `on`           |
-| `transactionFilter` | Optional filter to determine whether the machine drives a particular transaction                |
-| `options`           | Optional `expectedStates`, which lists the states expected to follow a state, and `prepareStep` |
+| Field     | Description                                                                              |
+| --------- | ---------------------------------------------------------------------------------------- |
+| `initial` | The initial transition a transaction takes on its first evaluation, or the move it makes |
+| `states`  | Every state, simple and final, in display order                                          |
+| `on`      | Transitions that apply in every non-final state, tried after the state's own             |
+| `options` | Optional `transactionFilter`, `expectedStates` and `prepareStep`                         |
+
+The top level holds what the diagram draws; `options` holds the rest. `transactionFilter` decides whether the machine drives a transaction, for a host that runs several machines. `expectedStates` lists the states expected to follow a state, and `prepareStep` adds labels and info to every step.
 
 A state has a `type`:
 
 | Type               | Fields                                                                            |
 | ------------------ | --------------------------------------------------------------------------------- |
-| `simple` (default) | Its `steps`, its `then`, and its transitions `on` each event key                  |
+| `simple` (default) | Its `steps`, its `then`, and its transitions `on` events                          |
 | `final`            | Its `outcome`, `completed` or `failed`, the status the transaction concludes with |
 
 A simple state either works or waits. A state with `steps` runs them, then moves on through its `then`. A state without steps has no `then`, and waits for an event in `on`.
 
 The initial transition is `{ run, to }`, where `run` reads the transaction and its `transaction-accepted` event, adds any rows to write, and returns `go` to one of `to`. A result can stand in for it: `initial: go("received")` enters `received` with nothing added.
 
-Event keys in `on` name lifecycle events, such as `step-outcome.settle` or `condition-signaled.settled.*`. `*` matches a whole segment, as in `step-outcome.*`. A transition is `{ run, to }`, where `run` reads the transaction and returns a result, and `to` lists the states it can move to. A transition without `to` cannot move the transaction; its `run` returns `stay` or `pass`. A result can also stand in for a transition, as in `then: go("settled")`.
+`on` holds transitions by type of event, each keyed by name:
+
+| Type                | Keyed by              | Runs on                                                               | Where             |
+| ------------------- | --------------------- | --------------------------------------------------------------------- | ----------------- |
+| `conditionSignaled` | a condition's name    | a signal meeting the transaction's condition of that name             | state and machine |
+| `stepFailed`        | a step's name, or `*` | the failed outcome of a step added in the current state               | state and machine |
+| `stepOutcome`       | a step's name, or `*` | a step's outcome, completed or failed, whichever state added the step | state             |
+
+```typescript
+"payee-committed": {
+  steps: ["delegate", "commit"],
+  then: go("committed"),
+  on: {
+    stepFailed: { commit: { run: commitFailed, to: ["committed", "recalled"] } },
+    conditionSignaled: { settled: { run: bookSettlement, to: ["settled"] } },
+  },
+},
+```
+
+For a step's outcome, the machine tries, in order: the state's `stepFailed` for the step, its `stepOutcome` for the step, its `stepFailed` for `*`, its `stepOutcome` for `*`, then the machine's `stepFailed` for the step and for `*`. The first that does not pass handles the outcome; a completed outcome it does not move on from then starts the state's next step.
+
+A state without steps may use `stepOutcome: { "*": ... }` to wait for the step that was running when the transaction entered it, such as when a cancel arrives mid-step.
+
+A transition is `{ run, to }`, where `run` reads the transaction and returns a result, and `to` lists the states it can move to. A transition without `to` cannot move the transaction; its `run` returns `stay` or `pass`. A result can also stand in for a transition, as in `then: go("settled")`.
 
 A transition returns one of:
 
@@ -248,15 +273,13 @@ A transition returns one of:
 
 A transition receives a context and an input. The context is the environment: the handler's config, the subledger reader, the builder for the rows it writes, and the definition. The input is the transaction as read before the event, its state, the event, and `updatedTransaction`: the transaction's labels and leg names, including those written earlier in the event's evaluation. Hooks read labels and legs from `updatedTransaction`, and steps, their outcomes, conditions and info from `transaction`. For the transition that handles the event, `updatedTransaction` is the transaction as read. While the transaction passes through states in one evaluation, `updatedTransaction.labels` holds the `state`, `previousStates` and `plannedSteps` from before the event, since the machine writes them once at the end; `input.state` and a `when`'s `previousStates` are current. `prepareStep` and `expectedStates` also receive `updatedTransaction`.
 
-`ifCompleted` and `ifFailed` run a transition only for a completed or failed step outcome.
-
 ### Steps
 
 A state's `steps` lists the steps it may run, in order. A step is a name, or `{ name, when?, prepare? }`, where the optional `when` decides whether the transaction runs it. Each `when` is asked once, on entering the state, with the transaction, the updated transaction, the state it came from and the states it has left. The chosen steps are recorded in the `plannedSteps` label.
 
 The chosen steps run one at a time. Entering the state adds the first, each completion adds the next, and the state's `then` runs after the last. With no step chosen, `then` runs on entry, so a transaction can pass through several states in one evaluation.
 
-When a step fails, the state's later steps are not added. A transition in `on` for that step's outcome can handle the failure; otherwise `onStepFailed` does. The outcome of a step from a state the transaction has already left neither adds a step nor reaches `onStepFailed`.
+When a step fails, the state's later steps are not added. The state's `stepFailed` for that step handles the failure, else the state's `stepFailed` for `*`, then the machine's. The outcome of a step from a state the transaction has already left neither adds a step nor reaches a `stepFailed`; only a `stepOutcome` sees it.
 
 A step completes when its outcome is written. A step workflow writes it when the work is finished. Where the work has an effect that lands later, a transition on the evidence writes it with `concludeStep`, completed or failed.
 

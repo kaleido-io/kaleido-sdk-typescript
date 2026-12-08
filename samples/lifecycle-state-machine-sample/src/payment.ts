@@ -32,11 +32,17 @@ export const payment = stateMachine({
     settled: { type: "final", outcome: "completed" },
     failed: { type: "final", outcome: "failed" },
   },
-  onStepFailed: {
-    run: (_ctx, { transaction, event }) => {
-      const step = transaction.steps?.find((s) => s.urn === event.subjectUrn);
-      return go("failed", { error: `${step?.name} failed` });
+  on: {
+    stepFailed: {
+      "*": {
+        run: (_ctx, { transaction, event }) => {
+          const step = transaction.steps?.find(
+            (s) => s.urn === event.subjectUrn,
+          );
+          return go("failed", { error: `${step?.name} failed` });
+        },
+        to: ["failed"],
+      },
     },
-    to: ["failed"],
   },
 });

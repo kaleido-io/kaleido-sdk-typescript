@@ -59,11 +59,11 @@ export const PLANNED_STEPS_LABEL = "plannedSteps";
 // ---------------------------------------------------------------------------
 // Definitions
 
-/** The key that names a state's `then` transition. */
+/** The name of a state's `then` transition in errors and the diagram. */
 const THEN = "then";
 
-/** The key that names the machine's `onStepFailed` transition. */
-const ON_STEP_FAILED = "onStepFailed";
+/** The key that stands for any step in `stepFailed` and `stepOutcome`. */
+const ANY_STEP = "*";
 
 /** The state machine definition. */
 export interface StateMachineDef<Config = unknown> {
@@ -72,20 +72,15 @@ export interface StateMachineDef<Config = unknown> {
   /** Every state, simple and final, in display order. */
   states: Record<string, StateDef<Config>>;
   /** Transitions that apply in every non-final state, after the state's own. */
-  on?: StateTransitions<Config>;
-  /**
-   * The transition taken when a step of the current state fails and no
-   * transition in `on` handles its outcome.
-   */
-  onStepFailed?: TransitionEntry<Config> | Next;
-  /** Whether the machine drives a transaction, for hosts that run several machines. Defaults to every transaction. */
-  transactionFilter?: (transaction: Transaction) => boolean;
+  on?: MachineTransitions<Config>;
   /** Options for how the machine runs. */
   options?: StateMachineOptions<Config>;
 }
 
 /** Options for how a state machine runs. */
 export interface StateMachineOptions<Config = unknown> {
+  /** Whether the machine drives a transaction, for hosts that run several machines. Defaults to every transaction. */
+  transactionFilter?: (transaction: Transaction) => boolean;
   /**
    * Predicts the states a transaction is expected to pass through after entering
    * `state`. Defaults to `findExpectedStates`. This is not a promise, only a
@@ -140,7 +135,7 @@ export interface SimpleStateDef<Config = unknown> {
   steps?: StepDef<Config>[];
   /** Runs after the last chosen step completes, or on entry when no step is chosen. */
   then?: TransitionEntry<Config> | Next;
-  /** Transitions on events, by event key. */
+  /** Transitions out of the state. */
   on?: StateTransitions<Config>;
 }
 
@@ -203,21 +198,31 @@ export type StepData = Pick<NewStep, "labels" | "info">;
 // ---------------------------------------------------------------------------
 // Transitions
 
-/** Transitions out of one state, by event key. */
-export type StateTransitions<Config = unknown> = Partial<
-  Record<EventKey, TransitionEntry<Config> | Next>
->;
+/** Transitions by name: of a condition, or of a step, where `*` stands for any step. */
+export type NamedTransitions<Config = unknown> = Record<string, TransitionEntry<Config> | Next>;
+
+/** The machine's transitions, which apply in every non-final state after the state's own. */
+export interface MachineTransitions<Config = unknown> {
+  /** On a signal that meets one of the transaction's conditions, by the condition's name. */
+  conditionSignaled?: NamedTransitions<Config>;
+  /**
+   * On the failed outcome of a step added in the current state, by the step's
+   * name, or `*` for any step.
+   */
+  stepFailed?: NamedTransitions<Config>;
+}
 
 /**
- * An event key: a lifecycle event name in which `*` may stand for a whole
- * segment. `step-outcome.notify` matches that event, `step-outcome.*` any
- * step's outcome, `condition-signaled.mint.*` every signal meeting the `mint`
- * condition.
+ * A state's transitions besides `then`: those the machine can have, and
+ * `stepOutcome`, which only a state can have.
  */
-export type EventKey =
-  | "transaction-outcome"
-  | `${"step-added" | "step-started" | "step-outcome" | "leg-added" | "condition-added"}.${string}`
-  | `condition-signaled.${string}.${string}`;
+export interface StateTransitions<Config = unknown> extends MachineTransitions<Config> {
+  /**
+   * On a step's outcome, completed or failed, by the step's name, or `*` for
+   * any step.
+   */
+  stepOutcome?: NamedTransitions<Config>;
+}
 
 /** A transition on an event: one that may move the transaction, or one that only stays or passes. */
 export type TransitionEntry<Config = unknown> =
@@ -340,59 +345,6 @@ export function pass(): Pass {
 }
 
 // ---------------------------------------------------------------------------
-// Step outcome transitions
-
-/**
- * Wrap a step outcome's transition to run only when the step outcome
- * is "completed".
- */
-export function ifCompleted<Config = unknown>(
-  transition: MovingTransition<Config> | Go,
-): MovingTransition<Config>;
-export function ifCompleted<Config = unknown>(
-  transition: StayingTransition<Config> | Stay | Pass,
-): StayingTransition<Config>;
-export function ifCompleted<Config = unknown>(
-  transition: TransitionEntry<Config> | Next,
-): TransitionEntry<Config> {
-  return ifStepStatus("completed", transition);
-}
-
-/**
- * Wrap a step outcome's transition to run only when the step outcome
- * is "failed".
- */
-export function ifFailed<Config = unknown>(
-  transition: MovingTransition<Config> | Go,
-): MovingTransition<Config>;
-export function ifFailed<Config = unknown>(
-  transition: StayingTransition<Config> | Stay | Pass,
-): StayingTransition<Config>;
-export function ifFailed<Config = unknown>(
-  transition: TransitionEntry<Config> | Next,
-): TransitionEntry<Config> {
-  return ifStepStatus("failed", transition);
-}
-
-/** Wraps a transition to run only when the step whose outcome is the event has `status`. */
-function ifStepStatus<Config>(
-  status: StepOutcomeInput["status"],
-  transition: TransitionEntry<Config> | Next,
-): TransitionEntry<Config> {
-  const check =
-    <Result extends Next>(run: TransitionFn<Config, Result>): TransitionFn<Config, Result | Pass> =>
-    (ctx, input) => {
-      const { transaction, event } = input;
-      const step = transaction.steps?.find((s) => s.urn === event.subjectUrn);
-      return step?.status === status ? run(ctx, input) : pass();
-    };
-  const entry = entryOf(transition);
-  return entry.to === undefined
-    ? { run: check(entry.run) }
-    : { to: entry.to, run: check(entry.run) };
-}
-
-// ---------------------------------------------------------------------------
 // Steps
 
 /** The URN of the transaction's step named `step`. */
@@ -511,17 +463,22 @@ function completableStates<Config>(def: StateMachineDef<Config>, ignore: string[
   return completable;
 }
 
-/** The possible targets of a state's transitions, including `then` and `onStepFailed`. */
+/** The possible targets of a state's transitions, including `then` and the machine's. */
 function successorsOf<Config>(def: StateMachineDef<Config>, state: string): string[] {
   const stateDef = simpleStateOf(def, state);
   if (!stateDef) {
     return [];
   }
+  const stateTransitions = transitionsOf(stateDef.on);
+  const machineTransitions = transitionsOf(def.on);
+  const steps = stepsOf(def, state);
   return [
     ...thenOf(stateDef),
-    ...transitionsOf(stateDef.on),
-    ...transitionsOf(def.on),
-    ...onStepFailedOf(def, state),
+    ...everyTransitionOf(stateTransitions),
+    ...Object.values(machineTransitions.conditionSignaled),
+    ...Object.entries(machineTransitions.stepFailed)
+      .filter(([step]) => (step === ANY_STEP ? steps.length > 0 : steps.includes(step)))
+      .map(([, transition]) => transition),
   ].flatMap(({ to }) => to);
 }
 
@@ -542,13 +499,6 @@ function simpleStateOf<Config>(
 /** The names of the steps a simple state declares; none for a final or unknown state. */
 function stepsOf<Config>(def: StateMachineDef<Config>, state: string): string[] {
   return (simpleStateOf(def, state)?.steps ?? []).map(stepNameOf);
-}
-
-/** The machine's `onStepFailed`, only for a state with steps. */
-function onStepFailedOf<Config>(def: StateMachineDef<Config>, state: string): Transition<Config>[] {
-  return def.onStepFailed === undefined || stepsOf(def, state).length === 0
-    ? []
-    : [transitionOf(ON_STEP_FAILED, def.onStepFailed)];
 }
 
 /** A state's `then` as a transition keyed "then", or none. */
@@ -594,14 +544,14 @@ export function stateMachine<Config = unknown>(def: StateMachineDef<Config>): St
 export class StateMachine<Config = unknown> {
   /** The initial transition. */
   private readonly initial: InitialTransition<Config>;
-  /** Each simple state's transitions, in declaration order. */
-  private readonly byState: Map<string, Transition<Config>[]>;
+  /** Each simple state's transitions. */
+  private readonly byState: Map<string, Transitions<Config>>;
   /** The machine's own transitions, which apply in every non-final state. */
-  private readonly anyState: Transition<Config>[];
-  /** The machine's `onStepFailed` transition, if it has one. */
-  private readonly stepFailed: Transition<Config>[];
+  private readonly anyState: Transitions<Config>;
   /** The transaction status each final state concludes with. */
   private readonly finalStatus: Map<string, TransactionOutcomeInput["status"]>;
+  /** The names of every step the machine's states declare. */
+  private readonly declaredSteps: Set<string>;
 
   /**
    * Initialize the state machine. Throws when the definition is invalid.
@@ -616,8 +566,7 @@ export class StateMachine<Config = unknown> {
       }),
     );
     this.anyState = transitionsOf(def.on);
-    this.stepFailed =
-      def.onStepFailed === undefined ? [] : [transitionOf(ON_STEP_FAILED, def.onStepFailed)];
+    this.declaredSteps = new Set(Object.keys(def.states).flatMap((state) => stepsOf(def, state)));
     this.finalStatus = new Map(
       Object.entries(def.states).flatMap(([state, s]) =>
         s.type === "final" ? [[state, s.outcome] as const] : [],
@@ -628,9 +577,9 @@ export class StateMachine<Config = unknown> {
 
   /**
    * Throws when the initial transition goes to no state or to an unknown
-   * one, a final state declares steps or transitions, a state has steps
-   * without a `then` or a `then` without steps, a state declares a step
-   * twice, or a transition has an invalid event key or target.
+   * one, a state has steps without a `then` or a `then` without steps, a
+   * state declares a step twice, a transition is keyed by a name it can never
+   * match, or a transition goes to an unknown state.
    */
   private validate() {
     const known = new Set(Object.keys(this.def.states));
@@ -640,14 +589,6 @@ export class StateMachine<Config = unknown> {
     const unknown = this.initial.to.filter((target) => !known.has(target));
     if (unknown.length > 0) {
       throw new Error(`The initial transition goes to unknown state ${unknown.join(", ")}`);
-    }
-    for (const [state, stateDef] of Object.entries(this.def.states)) {
-      if (
-        stateDef.type === "final" &&
-        ("steps" in stateDef || "on" in stateDef || "then" in stateDef)
-      ) {
-        throw new Error(`Final state ${state} declares steps or transitions`);
-      }
     }
     for (const [state, transitions] of this.byState) {
       const stateDef = simpleStateOf(this.def, state)!;
@@ -661,26 +602,51 @@ export class StateMachine<Config = unknown> {
       if (new Set(steps).size !== steps.length) {
         throw new Error(`State ${state} declares a step twice`);
       }
-      checkTransitions(state, [...thenOf(stateDef), ...transitions], known);
+      checkConditionNames(`State ${state}`, transitions);
+      for (const step of Object.keys(transitions.stepFailed)) {
+        if (step !== ANY_STEP && !steps.includes(step)) {
+          throw new Error(`State ${state} stepFailed.${step}: not a step of ${state}`);
+        }
+      }
+      for (const step of Object.keys(transitions.stepOutcome)) {
+        if (step !== ANY_STEP && !this.declaredSteps.has(step)) {
+          throw new Error(`State ${state} stepOutcome.${step}: not a step of the machine`);
+        }
+      }
+      checkTransitions(
+        `State ${state}`,
+        [...thenOf(stateDef), ...everyTransitionOf(transitions)],
+        known,
+      );
     }
-    checkTransitions("any state", [...this.anyState, ...this.stepFailed], known);
+    checkConditionNames("The machine's", this.anyState);
+    for (const step of Object.keys(this.anyState.stepFailed)) {
+      if (step !== ANY_STEP && !this.declaredSteps.has(step)) {
+        throw new Error(`The machine's stepFailed.${step}: not a step of the machine`);
+      }
+    }
+    checkTransitions("The machine's", everyTransitionOf(this.anyState), known);
   }
 
   /**
    * Whether the machine may act on the given event: a transaction's
-   * creation, the outcome of a step a state declares, or an event a
-   * transition matches.
+   * creation, the outcome of a step a state declares, or a signal for a
+   * condition a transition names.
    */
   handles(event: LifecycleEvent): boolean {
     if (event.eventType === "transaction-accepted") {
       return true;
     }
-    const declared = [...this.byState.keys()].flatMap((state) => stepsOf(this.def, state));
-    if (declared.some((step) => event.name === `step-outcome.${step}`)) {
-      return true;
+    if (event.eventType === "step-outcome") {
+      return this.declaredSteps.has(subjectNameOf(event));
     }
-    const transitions = [...this.byState.values(), this.anyState].flat();
-    return transitions.some(({ eventKey }) => matchesKey(eventKey, event.name));
+    if (event.eventType === "condition-signaled") {
+      const condition = subjectNameOf(event);
+      return [...this.byState.values(), this.anyState].some(
+        (t) => condition in t.conditionSignaled,
+      );
+    }
+    return false;
   }
 
   /**
@@ -741,21 +707,17 @@ export class StateMachine<Config = unknown> {
 
   /**
    * Run the transitions that match the event, each with a fresh builder,
-   * until one handles it (does not pass): the state's own, the machine's own,
-   * then `onStepFailed` for the failed outcome of a step of the state.
-   * Returns that transition's builder and result, or an empty builder and a
-   * stay when none handles it.
+   * until one handles it (does not pass): the state's own, then the
+   * machine's. Returns that transition's builder and result, or an empty
+   * builder and a stay when none handles it.
    */
   private async transition(
     ctx: EvaluationContext<Config>,
     input: Moment,
   ): Promise<{ builder: BulkUpsertBuilder; next: Go | Stay }> {
-    const thisState = this.byState.get(input.state) ?? [];
     const candidates = [
-      ...[...thisState, ...this.anyState].filter(({ eventKey }) =>
-        matchesKey(eventKey, input.event.name),
-      ),
-      ...this.stepFailedFor(input),
+      ...transitionsFor(this.byState.get(input.state)!, input),
+      ...transitionsFor(this.anyState, input),
     ];
     for (const transition of candidates) {
       const builder = transitionBuilder();
@@ -767,27 +729,18 @@ export class StateMachine<Config = unknown> {
     return { builder: transitionBuilder(), next: stay() };
   }
 
-  /** The machine's `onStepFailed`, when the event is the failed outcome of a step of the current state. */
-  private stepFailedFor({ transaction, state, event }: Moment): Transition<Config>[] {
-    if (event.eventType !== "step-outcome") {
-      return [];
-    }
-    const step = transaction.steps?.find((s) => s.urn === event.subjectUrn);
-    return step?.status === "failed" && step.labels?.[STATE_LABEL] === state ? this.stepFailed : [];
-  }
-
   /** Run one transition, with the transaction as the builder has updated it. A `go` to a state outside its `to` list is an error. */
   private async run(
     ctx: EvaluationContext<Config>,
     builder: BulkUpsertBuilder,
     input: Moment,
-    { eventKey, to, run }: Transition<Config>,
+    { path, to, run }: Transition<Config>,
   ): Promise<Next> {
     const updatedTransaction = updatedTransactionOf(input.transaction, builder);
     const next = await run({ ...ctx, builder, def: this.def }, { ...input, updatedTransaction });
     if (next.action === "go" && next.state !== input.state && !to.includes(next.state)) {
       throw new Error(
-        `Transition ${input.state} on ${eventKey}: went to ${next.state}, which is not in its to: ${to.join(", ")}`,
+        `State ${input.state} ${path}: went to ${next.state}, which is not in its to: ${to.join(", ")}`,
       );
     }
     return next;
@@ -1015,40 +968,41 @@ export class StateMachine<Config = unknown> {
 
   /**
    * A mermaid `stateDiagram-v2` of the machine: one arrow per source and
-   * target, labeled with the event keys that take it or "then", and under
-   * each state its steps. The machine's global transitions all leave one
-   * "any state" node, and `onStepFailed` renders one "step failed" node.
+   * target, labeled with the transitions that take it or "then", and under
+   * each state its steps. The machine's own transitions on signals leave one
+   * "any state" node, and its transitions on failed steps one "step failed"
+   * node.
    */
   mermaid(): string {
-    const eventKeysByArrow = new Map<string, string[]>();
+    const pathsByArrow = new Map<string, string[]>();
     const reached = new Set<string>();
     const draw = (from: string, transitions: Transition<Config>[]) => {
-      for (const { eventKey, to } of transitions) {
+      for (const { path, to } of transitions) {
         for (const target of to) {
           const arrow = `${from} --> ${target}`;
-          eventKeysByArrow.set(arrow, [...(eventKeysByArrow.get(arrow) ?? []), eventKey]);
+          pathsByArrow.set(arrow, [...(pathsByArrow.get(arrow) ?? []), path]);
           reached.add(target);
         }
       }
     };
     for (const [state, transitions] of this.byState) {
-      draw(state, [...thenOf(simpleStateOf(this.def, state)!), ...transitions]);
+      draw(state, [...thenOf(simpleStateOf(this.def, state)!), ...everyTransitionOf(transitions)]);
     }
-    draw("anyState", this.anyState);
-    draw("stepFailed", this.stepFailed);
+    draw("anyState", Object.values(this.anyState.conditionSignaled));
+    draw("stepFailed", Object.values(this.anyState.stepFailed));
 
     const lines = ["stateDiagram-v2"];
-    if (this.def.on) {
+    if (Object.keys(this.anyState.conditionSignaled).length > 0) {
       lines.push('    state "any state" as anyState');
     }
-    if (this.def.onStepFailed) {
+    if (Object.keys(this.anyState.stepFailed).length > 0) {
       lines.push('    state "step failed" as stepFailed');
     }
     for (const target of this.initial.to) {
       lines.push(`    [*] --> ${target}`);
     }
-    for (const [arrow, eventKeys] of eventKeysByArrow) {
-      lines.push(`    ${arrow}: ${eventKeys.join("<br/>")}`);
+    for (const [arrow, paths] of pathsByArrow) {
+      lines.push(`    ${arrow}: ${paths.join("<br/>")}`);
     }
     for (const state of reached) {
       if (this.finalStatus.has(state)) {
@@ -1089,9 +1043,7 @@ export async function handleEvents<Config>(
       continue;
     }
     const { transaction, signal } = read;
-    const machine = machines.find(
-      (m) => m.def.transactionFilter === undefined || m.def.transactionFilter(transaction),
-    );
+    const machine = machines.find((m) => m.def.options?.transactionFilter?.(transaction) ?? true);
     if (!machine) {
       log.warn(`No state machine drives ${transaction.urn}; skipping ${event.name}`);
       continue;
@@ -1134,116 +1086,153 @@ export async function readTransaction(
 }
 
 // ---------------------------------------------------------------------------
-// Internals
+// Reading transitions
 
-/** The number of parts each type of event name has after its type. */
-const NAME_PARTS: Record<LifecycleEvent["eventType"], number> = {
-  "transaction-accepted": 0,
-  "transaction-outcome": 0,
-  "step-added": 1,
-  "step-started": 1,
-  "step-outcome": 1,
-  "leg-added": 1,
-  "condition-added": 1,
-  "condition-signaled": 2,
-};
+/** A transition of the definition. */
+interface Transition<Config = unknown> {
+  /** Names the transition in errors and the diagram, such as `stepFailed.settle` or `then`. */
+  path: string;
+  /** The states it may move the transaction to; none for one that only stays or passes. */
+  to: string[];
+  /** Decides the transition. */
+  run: TransitionFn<Config, Next>;
+}
 
-/** Split an event name or key into its type and parts, or undefined if it fits no format. */
-function splitName(name: string): { type: string; parts: string[] } | undefined {
-  const [type, ...segments] = name.split(".");
-  switch (NAME_PARTS[type as LifecycleEvent["eventType"]]) {
-    case 0:
-      // <type>
-      return segments.length === 0 ? { type, parts: [] } : undefined;
-    case 1:
-      // <type>.<member>, where the member's name may contain dots
-      return segments.length >= 1 ? { type, parts: [segments.join(".")] } : undefined;
-    case 2: {
-      // condition-signaled.<condition>.<signal id>, where the signal id has no dots
-      const signalId = segments.pop();
-      return segments.length >= 1 && signalId
-        ? { type, parts: [segments.join("."), signalId] }
-        : undefined;
+/**
+ * Normalize one transition from the definition into a `Transition`.
+ */
+function transitionOf<Config>(
+  path: string,
+  transition: TransitionEntry<Config> | Next,
+): Transition<Config> {
+  if ("run" in transition) {
+    return {
+      path,
+      to: transition.to ?? [],
+      run: transition.run,
+    };
+  }
+  return {
+    path,
+    to: transition.action === "go" ? [transition.state] : [],
+    run: () => transition,
+  };
+}
+
+/** The transitions of an `on`, by the condition or step each is for. */
+interface Transitions<Config = unknown> {
+  conditionSignaled: Record<string, Transition<Config>>;
+  stepFailed: Record<string, Transition<Config>>;
+  stepOutcome: Record<string, Transition<Config>>;
+}
+
+/** Reads the transitions of an `on`, by event type and name. */
+function transitionsOf<Config>(on: StateTransitions<Config> = {}): Transitions<Config> {
+  const named = (
+    type: keyof StateTransitions<Config>,
+    transitions: NamedTransitions<Config> = {},
+  ) =>
+    Object.fromEntries(
+      Object.entries(transitions).flatMap(([name, transition]) =>
+        transition === undefined
+          ? []
+          : [[name, transitionOf(`${type}.${name}`, transition)] as const],
+      ),
+    );
+  return {
+    conditionSignaled: named("conditionSignaled", on.conditionSignaled),
+    stepFailed: named("stepFailed", on.stepFailed),
+    stepOutcome: named("stepOutcome", on.stepOutcome),
+  };
+}
+
+/** Lists every transition of an `on`, whatever event it is for. */
+function everyTransitionOf<Config>(transitions: Transitions<Config>): Transition<Config>[] {
+  return [
+    ...Object.values(transitions.conditionSignaled),
+    ...Object.values(transitions.stepFailed),
+    ...Object.values(transitions.stepOutcome),
+  ];
+}
+
+/**
+ * The step or condition an event names: the step of `step-outcome.<step>`, or
+ * the condition of `condition-signaled.<condition>.<signal id>`.
+ */
+function subjectNameOf(event: LifecycleEvent): string {
+  const rest = event.name.slice(event.eventType.length + 1);
+  return event.eventType === "condition-signaled" ? rest.slice(0, rest.lastIndexOf(".")) : rest;
+}
+
+/**
+ * Picks the transitions of an `on` that the event matches, in the order they
+ * are tried:
+ * - for a signal, the transition for its condition;
+ * - for a step's outcome, `stepFailed` for the step, `stepOutcome` for the
+ *   step, `stepFailed` for `*`, then `stepOutcome` for `*`.
+ *
+ * `stepFailed` matches only the failed outcome of a step added in the current
+ * state.
+ */
+function transitionsFor<Config>(
+  transitions: Transitions<Config>,
+  input: Moment,
+): Transition<Config>[] {
+  const { transaction, state, event } = input;
+  switch (event.eventType) {
+    case "condition-signaled": {
+      const subject = subjectNameOf(event);
+      const transition = transitions.conditionSignaled[subject];
+      return transition ? [transition] : [];
+    }
+    case "step-outcome": {
+      const subject = subjectNameOf(event);
+      const step = transaction.steps?.find((s) => s.urn === event.subjectUrn);
+      const failed = step?.status === "failed" && step.labels?.[STATE_LABEL] === state;
+      return [subject, ANY_STEP]
+        .flatMap((key) => [
+          failed ? transitions.stepFailed[key] : undefined,
+          transitions.stepOutcome[key],
+        ])
+        .filter((t): t is Transition<Config> => t !== undefined);
     }
     default:
-      return undefined;
+      return [];
   }
 }
+
+// ---------------------------------------------------------------------------
+// Internals
 
 /** The items of a comma-separated label; none for an unset or empty one. */
 function listOf(label: string | undefined): string[] {
   return label ? label.split(",") : [];
 }
 
-/** Whether an event key matches an event name: part by part, `*` standing for any whole part. */
-export function matchesKey(eventKey: string, eventName: string): boolean {
-  const key = splitName(eventKey);
-  const name = splitName(eventName);
-  return (
-    !!key &&
-    !!name &&
-    key.type === name.type &&
-    key.parts.every((part, i) => part === "*" || part === name.parts[i])
-  );
+/**
+ * Throws when a transition on a signal is keyed by `*` or an empty condition
+ * name. `owner` names the state or the machine, to prefix the error message.
+ */
+function checkConditionNames<Config>(owner: string, transitions: Transitions<Config>): void {
+  for (const condition of Object.keys(transitions.conditionSignaled)) {
+    if (!condition || condition.includes(ANY_STEP)) {
+      throw new Error(`${owner} conditionSignaled: invalid condition name ${condition}`);
+    }
+  }
 }
 
-/** A transition as the machine reads it: its event key, its targets and its function. */
-interface Transition<Config = unknown> {
-  eventKey: string;
-  to: string[];
-  run: TransitionFn<Config, Next>;
-}
-
-/** The transitions of an `on` map, in declaration order. */
-function transitionsOf<Config>(on: StateTransitions<Config> = {}): Transition<Config>[] {
-  return Object.entries(on).flatMap(([eventKey, transition]) =>
-    transition === undefined ? [] : [transitionOf(eventKey, transition)],
-  );
-}
-
-/** A transition as the machine reads it, with no targets when it declares none. */
-function transitionOf<Config>(
-  eventKey: string,
-  transition: TransitionEntry<Config> | Next,
-): Transition<Config> {
-  const { to, run } = entryOf(transition);
-  return { eventKey, to: to ?? [], run };
-}
-
-/** Throws when a transition has an invalid event key or goes to a state the machine does not know. */
+/** Throws when a transition goes to a state the machine does not know. */
 function checkTransitions<Config>(
-  state: string,
+  owner: string,
   transitions: Transition<Config>[],
   known: Set<string>,
 ): void {
-  for (const { eventKey, to } of transitions) {
-    const split = splitName(eventKey);
-    const validKey =
-      eventKey === THEN ||
-      eventKey === ON_STEP_FAILED ||
-      (split?.type !== "transaction-accepted" &&
-        split?.parts.every((part) => part === "*" || (part && !part.includes("*"))));
-    if (!validKey) {
-      throw new Error(`Transition ${state} on ${eventKey}: invalid event key`);
-    }
+  for (const { path, to } of transitions) {
     const unknown = to.filter((target) => !known.has(target));
     if (unknown.length > 0) {
-      throw new Error(
-        `Transition ${state} on ${eventKey}: goes to unknown state ${unknown.join(", ")}`,
-      );
+      throw new Error(`${owner} ${path}: goes to unknown state ${unknown.join(", ")}`);
     }
   }
-}
-
-/** The entry for a transition: itself, or for a bare result, an entry that returns it. */
-function entryOf<Config>(transition: TransitionEntry<Config> | Next): TransitionEntry<Config> {
-  if ("run" in transition) {
-    return transition;
-  }
-  if (transition.action === "go") {
-    return { to: [transition.state], run: () => transition };
-  }
-  return { run: () => transition };
 }
 
 /** A transition's input before the machine adds the updated transaction. */
