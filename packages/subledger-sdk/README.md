@@ -6,7 +6,7 @@ This package is one of several Kaleido TypeScript SDK packages. For details of o
 
 ## What this SDK provides
 
-- **`SubledgerClient`** — typed client for the subledger service. The current release supports bulk query and bulk upsert across every collection.
+- **`SubledgerClient`** — typed client for the subledger service. It wraps the bulk query and bulk upsert endpoints, which cover every collection.
 - **`BulkUpsertBuilder`** — accumulates writes into one bulk upsert, naming each row once, with optional auto-flush
 - **Types** — every schema in the service's OpenAPI document, by name (`Step`, `TransactionInput`, `QueryJSON`, …)
 - **`errorCode(err)`** — the `KAxxxxxx` code of a failed request; `ErrorCodes` names the common ones, such as `UniqueConflict`
@@ -196,7 +196,7 @@ const found = await sl.bulkQuery({
 
 ## Lifecycle state machines
 
-The lifecycle module of the subledger records each transaction through its life, up to its outcome: its steps, legs and conditions. A transaction type takes one of three shapes.
+The lifecycle module of the subledger records each transaction through its life, up to its outcome: its state transitions, steps, legs and conditions. A transaction type takes one of three shapes.
 
 | Shape    | Use when                                                                     | What runs                                                           |
 | -------- | ---------------------------------------------------------------------------- | ------------------------------------------------------------------- |
@@ -206,7 +206,7 @@ The lifecycle module of the subledger records each transaction through its life,
 
 **Record.** The process writes the transaction, its steps and its outcome directly, and decides everything itself. A Record that outgrows one call moves to Dispatch by moving its sequencing into a state machine; the work itself carries over.
 
-**Dispatch.** A state machine from `@kaleido-io/subledger-sdk/state-machine` decides the steps and their order, and dispatches each one by adding it to the transaction. A runner picks the step up from its `step-added` event, writes its start, does the work, and writes its outcome. A runner may hold the step open until its own work's effect lands, such as a chain transaction's receipt, and then write the outcome. A machine of one working state is enough:
+**Dispatch.** A state machine from `@kaleido-io/subledger-sdk/state-machine` decides the steps and their order, and dispatches each one by adding it to the transaction. A runner picks the step up from its `step-added` event, does the work, and writes its outcome. A runner may hold the step open until its own work's effect lands, such as a chain transaction's receipt, and then write the outcome. A machine of one working state is enough:
 
 ```typescript
 const transfer = stateMachine({
@@ -228,7 +228,7 @@ const transfer = stateMachine({
 });
 ```
 
-The machine also records what a user sees of the plan: the `state`, `plannedSteps` and `expectedStates` labels, and the diagram `mermaid()` draws.
+The machine also records what a user sees of the plan: a state transition for each move, holding the chosen steps and the states expected to follow, and the diagram `mermaid()` draws.
 
 **React.** The machine adds states and transitions `on` events from sources the transaction does not control. A transaction type needs them when:
 
@@ -245,7 +245,7 @@ A condition is a request to receive the signals on its `waitKey`, nothing more: 
 A state machine is defined via `stateMachine(def: StateMachineDef)`. The state machine definition sets out the list of `states` for the transaction, along with the `steps` that may execute in each state and the transitions that run based on transaction events.
 
 - A **state** is something that has become true of the transaction. Where parties share a transaction, the states are agreed between them, and often mirror states from a shared smart contract.
-- A **step** is a unit of work to be done. Its row asks for the work; its start records that a runner took it up, and its outcome that the work ended.
+- A **step** is a unit of work to be done. Its row asks for the work, and its outcome records that the work ended.
 - A **workflow** is the platform method for carrying out a step. A workflow has its own internal stages, but anything internal to a workflow is an operational detail and not a part of the lifecycle record.
 
 A definition is comprised of:
@@ -268,7 +268,7 @@ A state has a `type`:
 
 A simple state either works or waits. A state with `steps` runs them, then moves on through its `then`. A state without steps has no `then`, and waits for an event in `on`.
 
-The initial transition is `{ run, to }`, where `run` reads the transaction and its `transaction-accepted` event, adds any rows to write, and returns `go` to one of `to`. A result can stand in for it: `initial: go("received")` enters `received` with nothing added.
+The initial transition is `{ run, to }`, where `run` reads the transaction and its `transaction-created` event, adds any rows to write, and returns `go` to one of `to`. A result can stand in for it: `initial: go("received")` enters `received` with nothing added.
 
 `on` holds transitions by type of event, each keyed by name:
 
@@ -303,17 +303,17 @@ A transition returns one of:
 | `stay()`              | Keeps the current state                                  |
 | `pass()`              | Passes the event to the next matching transition         |
 
-A transition receives a context and an input. The context is the environment: the handler's config, the subledger reader, the builder for the rows it writes, and the definition. The input is the transaction as read before the event, its state, the event, and `updatedTransaction`: the transaction's labels and leg names, including those written earlier in the event's evaluation. Hooks read labels and legs from `updatedTransaction`, and steps, their outcomes, conditions and info from `transaction`. For the transition that handles the event, `updatedTransaction` is the transaction as read. While the transaction passes through states in one evaluation, `updatedTransaction.labels` holds the `state`, `previousStates` and `plannedSteps` from before the event, since the machine writes them once at the end; `input.state` and a `when`'s `previousStates` are current. `prepareStep` and `expectedStates` also receive `updatedTransaction`.
+A transition receives a context and an input. The context is the environment: the handler's config, the subledger reader, the builder for the rows it writes, and the definition. The input is the transaction as read before the event, its state, the event, and `updatedTransaction`: the transaction's labels and leg names, including those written earlier in the event's evaluation. Hooks read labels and legs from `updatedTransaction`, and steps, their outcomes, conditions and info from `transaction`. For the transition that handles the event, `updatedTransaction` is the transaction as read. `prepareStep` and `expectedStates` also receive `updatedTransaction`.
 
 ### Steps
 
-A state's `steps` lists the steps it may run, in order. A step is a name, or `{ name, when?, prepare? }`, where the optional `when` decides whether the transaction runs it. Each `when` is asked once, on entering the state, with the transaction, the updated transaction, the state it came from and the states it has left. The chosen steps are recorded in the `plannedSteps` label.
+A state's `steps` lists the steps it may run, in order. A step is a name, or `{ name, when?, prepare? }`, where the optional `when` decides whether the transaction runs it. Each `when` is asked once, on entering the state, with the transaction, the updated transaction, the state it came from and the states it has left. The chosen steps are recorded in the `plannedSteps` of the state transition that entered the state.
 
 The chosen steps run one at a time. Entering the state adds the first, each completion adds the next, and the state's `then` runs after the last. With no step chosen, `then` runs on entry, so a transaction can pass through several states in one evaluation.
 
 When a step fails, the state's later steps are not added. The state's `stepFailed` for that step handles the failure, else the state's `stepFailed` for `*`, then the machine's. The outcome of a step from a state the transaction has already left neither adds a step nor reaches a `stepFailed`; only a `stepOutcome` sees it.
 
-A step completes when its outcome is written. A step workflow writes it when the work is finished. Where the work has an effect that lands later, a transition on the evidence writes it with `concludeStep`, completed or failed.
+A step completes when its outcome is written. Its runner writes it when the work is finished. Where the work has an effect that lands later, a transition on the evidence writes it with `concludeStep`, completed or failed.
 
 A transition on the completion of one of the state's own steps runs before the next step is added, and the sequence advances unless that transition moves the transaction.
 
@@ -338,11 +338,13 @@ Between those points, consecutive steps can share one working state.
 
 ### Entering a state
 
-An active transaction's first evaluation, on its `transaction-accepted` event, takes the initial transition and enters the state it goes to. Until then the transaction ignores every other event. A transaction that concluded without a state, such as one written before the machine, is ignored, so a stream replayed from its start does not restart it.
+An active transaction's first evaluation, on its `transaction-created` event, takes the initial transition and enters the state it goes to. Until then the transaction ignores every other event. A transaction that concluded without a state, such as one written before the machine, is ignored, so a stream replayed from its start does not restart it.
 
-Entering a state writes the `state`, `previousStates`, `expectedStates` and `plannedSteps` labels, once for the state the evaluation ends in, then adds the first chosen step. Entering a final state concludes the transaction with the state's `outcome` status and the move's `outcome`, such as its `error`. The outcome's `causationUrn` is the event, unless the move's outcome gives one. A move to a state that is not final cannot give an outcome.
+Each move writes a state transition, which sets the transaction's `state`. A move through several states writes one transition for each. A transition is named after the event and the state entered, so a redelivered event writes it once, and its `causationUrn` is the event. Its `info` is a `StateTransitionInfo`: the `path` of the transition that made the move (`initial`, `then`, or a path such as `stepOutcome.report`), the `plannedSteps` chosen on entry, and the `expectedStates`. `StateTransitionInfo` is a zod schema, so `StateTransitionInfo.parse(transition.info)` reads one.
 
-`previousStates` lists, comma-separated, the states the transaction has left, in order, including those passed through. `expectedStates` lists, comma-separated in declared order, the states expected to follow, through each state's `then` and transitions. From a state that can reach a completed final state, it lists the reachable states that can also complete; from one that cannot, the reachable states that cannot. `findExpectedStates(def, state, { ignore })` computes it, where `ignore` names states that do not count as a way to complete. `options.expectedStates` replaces the rule.
+Entering a state adds its first chosen step. Entering a final state concludes the transaction with the state's `outcome` status and the move's `outcome`, such as its `error`. The outcome's `causationUrn` is the event, unless the move's outcome gives one. A move to a state that is not final cannot give an outcome.
+
+A `when`'s `previousStates` lists the states the transaction has left, in order, from its state transitions and including those passed through. `expectedStates` lists, in declared order, the states expected to follow, through each state's `then` and transitions. From a state that can reach a completed final state, it lists the reachable states that can also complete; from one that cannot, the reachable states that cannot. `findExpectedStates(def, state, { ignore })` computes it, where `ignore` names states that do not count as a way to complete. `options.expectedStates` replaces the rule.
 
 A transaction in a state the definition lacks is logged and left unchanged.
 
@@ -387,7 +389,7 @@ A runner is any consumer of `step-added` events that writes step outcomes throug
 
 The machine owns these parts of a transaction:
 
-- the labels `state`, `previousStates`, `plannedSteps` and `expectedStates` on the transaction, and `state` on each step;
+- the transaction's state transitions, and the label `state` on each step;
 - the steps, each named in the definition and written once per transaction;
 - the transaction's outcome, written on entering a final state.
 
@@ -399,7 +401,7 @@ Every component schema of the service's OpenAPI document is exported by its sche
 
 ### Updating the generated types
 
-`swagger/subledger.yaml` is a copy of `subledger/swagger.yaml` from firefly-enterprise; its first line names the source commit. After replacing it (keeping that header line), run `npm run schema` to regenerate `src/schema.ts`. `npm run lint` fails when the two disagree.
+`swagger/subledger.yaml` is a copy of `subledger/swagger.yaml` from firefly-enterprise. After replacing it, run `npm run schema` to regenerate `src/schema.ts`. `npm run lint` fails when the two disagree.
 
 ## License
 
