@@ -416,7 +416,7 @@ describe("evaluate", () => {
       {
         transactionTypeUrn: TYPE,
         updateStrategy: "create_or_ignore",
-        labelStrategy: "create_or_ignore",
+        labelStrategy: "create_or_update",
         items: [{ name: "check", transactionUrn: TX, labels: { state: "received" } }],
       },
     ]);
@@ -456,6 +456,22 @@ describe("evaluate", () => {
     await expect(twice.evaluate(ctx, tx, signaled("poke"))).rejects.toThrow(
       "Step x was added in state z; it cannot be added again in b",
     );
+  });
+
+  it("keeps the step a redelivered outcome would add again", async () => {
+    const steps = stateMachine({
+      initial: go("a"),
+      states: {
+        a: { steps: ["x", "y"], then: go("done") },
+        done: { type: "final", outcome: "completed" },
+      },
+    });
+    const tx = inState("a", {
+      stateTransitions: movedThrough(["a"], ["x", "y"]),
+      steps: [step("x", "a", "completed"), step("y", "a")],
+    });
+    const result = await steps.evaluate(ctx, tx, outcome("x"));
+    expect(result?.body.lifecycle?.steps).toBeUndefined();
   });
 
   it("runs a step given as an object with no when", async () => {
