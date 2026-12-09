@@ -930,10 +930,10 @@ export class StateMachine<Config = unknown> {
   }
 
   /**
-   * Writes the step named `name` to the transaction, labelled with `state`.
-   * The step's own `prepare`, then `prepareStep`, give its labels and info.
-   * Throws unless `state` declares the step, and when another state already
-   * added it.
+   * Writes the step named `name` to the transaction, labelled with `state`,
+   * if the transaction does not have it yet. The step's own `prepare`, then
+   * `prepareStep`, give its labels and info. Throws unless `state` declares
+   * the step, and when another state already added it.
    */
   private async writeStep(
     ctx: EvaluationContext<Config>,
@@ -948,10 +948,13 @@ export class StateMachine<Config = unknown> {
     }
     const { transaction, event } = input;
     const added = transaction.steps?.find((s) => s.name === name);
-    if (added && added.labels?.[STEP_STATE_LABEL] !== state) {
-      throw new Error(
-        `Step ${name} was added in state ${added.labels?.[STEP_STATE_LABEL]}; it cannot be added again in ${state}`,
-      );
+    if (added) {
+      if (added.labels?.[STEP_STATE_LABEL] !== state) {
+        throw new Error(
+          `Step ${name} was added in state ${added.labels?.[STEP_STATE_LABEL]}; it cannot be added again in ${state}`,
+        );
+      }
+      return;
     }
     const own =
       typeof declared === "string" || !declared.prepare
@@ -973,9 +976,6 @@ export class StateMachine<Config = unknown> {
       throw new Error(`prepareStep renamed step ${step.name} to ${prepared.name}`);
     }
     const { labels, info } = prepared;
-    builder.lifecycle.configure({
-      steps: { labelStrategy: "create_or_ignore" },
-    });
     builder.lifecycle.add({
       steps: [
         {
