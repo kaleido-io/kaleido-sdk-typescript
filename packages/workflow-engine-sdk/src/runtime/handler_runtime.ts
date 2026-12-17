@@ -114,6 +114,9 @@ export interface HandlerRuntimeConfig {
   pongTimeoutMs?: number;
 }
 
+/** Longest wait between reconnect loops once one has run out of attempts. */
+const MAX_RECONNECT_RETRY_DELAY_MS = 30_000;
+
 /**
  * Internal runtime that manages WebSocket connection and handler lifecycle.
  */
@@ -493,7 +496,11 @@ export class HandlerRuntime {
             );
           });
         }),
-      this.config.maxAttempts ? { numOfAttempts: this.config.maxAttempts } : {}
+      {
+        ...(this.config.maxAttempts ? { numOfAttempts: this.config.maxAttempts } : {}),
+        // stop() ends the loop at its next attempt
+        retry: () => this.shouldReconnect,
+      }
       );
     } finally {
       this.connecting = false;
@@ -543,11 +550,34 @@ export class HandlerRuntime {
       // retries) followed by a 'close' would spawn a second, competing loop.
       const delay = this.config.reconnectDelay || 1000;
       log.info('Reconnecting', { delay });
-      this.reconnectTimer = setTimeout(() => {
-        this.reconnectTimer = undefined;
-        this.connectWebSocket();
-      }, delay);
+      this.scheduleReconnect(delay);
     }
+  }
+
+  /**
+   * Reconnect after an established connection dropped. When a connectWebSocket()
+   * loop runs out of attempts this logs the failure and tries again after a
+   * capped delay, until the engine answers or stop() is called. The rejection is
+   * always handled here: nothing awaits this path, so an unhandled one would end
+   * the process.
+   */
+  private scheduleReconnect(delay: number): void {
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = undefined;
+      this.connectWebSocket().catch((error: unknown) => {
+        if (!this.shouldReconnect) {
+          return;
+        }
+        const retryDelay = Math.min(this.config.reconnectDelay || 1000, MAX_RECONNECT_RETRY_DELAY_MS);
+        log.error('Reconnect attempts exhausted, will keep trying', {
+          error: error instanceof Error ? error.message || error.name : String(error),
+          retryDelay,
+        });
+        if (!this.reconnectTimer) {
+          this.scheduleReconnect(retryDelay);
+        }
+      });
+    }, delay);
   }
 
   private onMessage(data: any, isBinary: boolean): void {

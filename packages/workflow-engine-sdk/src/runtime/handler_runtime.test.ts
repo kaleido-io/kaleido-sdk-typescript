@@ -669,6 +669,93 @@ describe('HandlerRuntime', () => {
         expect(handlerRuntime.isWebSocketConnected).toBe(true);
         handlerRuntime.stop();
     })
+    describe('when the engine stays unreachable after a first connection', () => {
+        let engineServer: ReturnType<typeof createServer> | undefined;
+        let engineWss: WebSocketServer | undefined;
+        let unhandled: unknown[];
+        const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+
+        const startEngine = (port: number) => new Promise<number>((resolve) => {
+            engineServer = createServer();
+            engineWss = new WebSocketServer({ server: engineServer });
+            engineWss.on('connection', (ws) => { ws.on('error', () => undefined); });
+            engineServer.listen(port, () => resolve((engineServer!.address() as { port: number }).port));
+        });
+        const stopEngine = () => new Promise<void>((resolve) => {
+            if (!engineServer) {
+                resolve();
+                return;
+            }
+            engineWss?.clients.forEach((c) => c.terminate());
+            engineWss?.close();
+            engineServer?.close(() => resolve());
+            engineServer = undefined;
+            engineWss = undefined;
+        });
+
+        beforeEach(() => {
+            unhandled = [];
+            process.on('unhandledRejection', onUnhandled);
+        });
+        afterEach(async () => {
+            process.off('unhandledRejection', onUnhandled);
+            handlerRuntime?.stop();
+            await stopEngine();
+        });
+
+        it('should log the failure, keep retrying and reconnect when the engine returns', async () => {
+            const port = await startEngine(0);
+            handlerRuntime = new HandlerRuntime({
+                ...handlerRuntimeConfig,
+                url: `ws://localhost:${port}/ws`,
+                reconnectDelay: 20,
+                maxAttempts: 2,
+            });
+            await handlerRuntime.start();
+            expect(handlerRuntime.isWebSocketConnected).toBe(true);
+
+            await stopEngine();
+            // Long enough for the first reconnect loop (2 attempts) to run out.
+            await new Promise(resolve => setTimeout(resolve, 1500));
+            expect(unhandled).toEqual([]);
+            expect(handlerRuntime.isWebSocketConnected).toBe(false);
+            expect(mockLogger.error).toHaveBeenCalledWith(
+                'Reconnect attempts exhausted, will keep trying',
+                expect.objectContaining({ error: expect.any(String) }),
+            );
+
+            await startEngine(port);
+            await new Promise(resolve => setTimeout(resolve, 1500));
+            expect(unhandled).toEqual([]);
+            expect(handlerRuntime.isWebSocketConnected).toBe(true);
+        });
+
+        it('should leave no timer behind when stopped while waiting to retry', async () => {
+            const port = await startEngine(0);
+            handlerRuntime = new HandlerRuntime({
+                ...handlerRuntimeConfig,
+                url: `ws://localhost:${port}/ws`,
+                reconnectDelay: 400,
+                maxAttempts: 1,
+            });
+            await handlerRuntime.start();
+            await stopEngine();
+            // Wait for the first reconnect loop to fail and park on its retry timer.
+            await new Promise(resolve => setTimeout(resolve, 600));
+            expect(handlerRuntime.isWebSocketConnected).toBe(false);
+            expect(mockLogger.error).toHaveBeenCalledWith(
+                'Reconnect attempts exhausted, will keep trying',
+                expect.anything(),
+            );
+            expect((handlerRuntime as any).reconnectTimer).toBeDefined();
+
+            handlerRuntime.stop();
+            expect((handlerRuntime as any).reconnectTimer).toBeUndefined();
+            await new Promise(resolve => setTimeout(resolve, 200));
+            expect((handlerRuntime as any).reconnectTimer).toBeUndefined();
+            expect(unhandled).toEqual([]);
+        });
+    })
     it('should handle an event source config message', async () => {
         handlerRuntime = new HandlerRuntime(handlerRuntimeConfig);
         handlerRuntime.registerEventSource('test-event-source', mockEventSource);
