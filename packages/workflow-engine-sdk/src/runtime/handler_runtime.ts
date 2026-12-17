@@ -106,7 +106,7 @@ export interface HandlerRuntimeConfig {
   options?: ClientOptions;
   // Reconnect delay is the delay before reconnecting to the workflow engine
   reconnectDelay?: number;
-  // Max attempts is the maximum number of attempts to reconnect to the workflow engine
+  // Max attempts per connect loop: start() fails when they run out; after a drop, a new loop starts
   maxAttempts?: number;
   // Ping interval is the interval between ping messages (default: 30s)
   pingIntervalMs?: number;
@@ -554,13 +554,7 @@ export class HandlerRuntime {
     }
   }
 
-  /**
-   * Reconnect after an established connection dropped. When a connectWebSocket()
-   * loop runs out of attempts this logs the failure and tries again after a
-   * capped delay, until the engine answers or stop() is called. The rejection is
-   * always handled here: nothing awaits this path, so an unhandled one would end
-   * the process.
-   */
+  /** Nothing awaits this path, so it must catch the rejection: an unhandled one ends the process. */
   private scheduleReconnect(delay: number): void {
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = undefined;
